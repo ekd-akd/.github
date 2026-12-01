@@ -96,6 +96,39 @@ on:
         type: boolean
         required: false
         default: true
+      lock-tools:
+        description: >-
+          python: take ruff and ty from the project (`uv run ruff`, `uv run ty`, versions from uv.lock, so CI
+          equals the local run), install with `uv sync --locked` (a failing sync, e.g. an unreachable private
+          dependency, fails the job instead of being swallowed), run pytest unconditionally, and run every gate
+          even when an earlier one is red. `ruff-version` is not used in this mode.
+        type: boolean
+        required: false
+        default: false
+      ruff-paths:
+        description: "python: paths passed to `ruff check` and `ruff format --check` (space separated)"
+        type: string
+        required: false
+        default: "."
+      working-directory:
+        description: "node: directory of the package (package.json, lockfile), relative to the repo root"
+        type: string
+        required: false
+        default: "."
+      setup-uv:
+        description: "install uv for language `static` too (python always gets it), for `commands` that call uv/uvx"
+        type: boolean
+        required: false
+        default: false
+      commands:
+        description: >-
+          Extra gates as a bash script (`bash -euo pipefail`), run last in the same job, with the repo checked out
+          and the private-dependency credentials set. For checks that are specific to one repo and have no input
+          here (generator drift, shellcheck, docker build, manifest validation). Written by the caller's own
+          workflow file, never from PR content.
+        type: string
+        required: false
+        default: ""
     secrets:
       SUBMODULE_TOKEN:
         description: "Token with contents:read on the private submodule repos; set as a repo secret in the caller"
@@ -122,7 +155,7 @@ jobs:
     #    `concurrency:` in the caller; use a group that does not start with `ci-reusable-` (same group in
     #    caller and callee deadlocks and cancels the running caller).
     concurrency:
-      group: ci-reusable-${{ github.workflow }}-${{ github.ref }}-${{ inputs.language }}-${{ inputs.python-version }}-${{ inputs.node-version }}-${{ inputs.ruff-format }}-${{ inputs.ty }}-${{ inputs.ty-paths }}-${{ inputs.ruff-version }}-${{ inputs.auth-registry }}-${{ inputs.submodules }}-${{ inputs.runs-on }}
+      group: ci-reusable-${{ github.workflow }}-${{ github.ref }}-${{ inputs.language }}-${{ inputs.python-version }}-${{ inputs.node-version }}-${{ inputs.ruff-format }}-${{ inputs.ty }}-${{ inputs.ty-paths }}-${{ inputs.ruff-version }}-${{ inputs.auth-registry }}-${{ inputs.submodules }}-${{ inputs.runs-on }}-${{ inputs.lock-tools }}-${{ inputs.ruff-paths }}-${{ inputs.working-directory }}-${{ inputs.setup-uv }}-${{ inputs.commands != '' }}
       cancel-in-progress: ${{ inputs.cancel-superseded }}
     steps:
       - uses: actions/checkout@v7
@@ -139,33 +172,12 @@ jobs:
       #   2. secrets ORG_PAT / SUBMODULE_TOKEN (GitHub-hosted runners; needs a repo-level secret on the Free plan).
       # The credential goes in through GIT_CONFIG_* environment variables for this job only: nothing is written
       # to ~/.gitconfig, so it cannot outlive the job on the self-hosted runner. The value is masked in the log.
+      # (The implementation is the composite action below, shared with the app repos; @main like every org ref.)
       - name: Git credentials for private ekd-akd dependencies
-        if: ${{ inputs.language == 'python' }}
-        env:
-          TOKEN: ${{ secrets.ORG_PAT || secrets.SUBMODULE_TOKEN }}
-          TOKEN_FILE: /etc/nuklaut/secrets/private-deps-token
-        run: |
-          set -euo pipefail
-          if ! git grep -q -E '(git\+|git = ")https://github\.com/ekd-akd/' -- '*pyproject.toml' '*uv.lock'; then
-            echo "no private ekd-akd git dependency — skipping"
-            exit 0
-          fi
-          source=secret
-          if [ -r "$TOKEN_FILE" ]; then
-            TOKEN="$(grep -m1 -v '^[[:space:]]*$' "$TOKEN_FILE" | tr -d '\r' || true)"
-            source=host-file
-          fi
-          if [ -z "${TOKEN:-}" ]; then
-            echo "::warning::private ekd-akd git dependency found but no token: neither $TOKEN_FILE on the runner nor ORG_PAT/SUBMODULE_TOKEN as a repo-level secret reached this job; uv sync will fail"
-            exit 0
-          fi
-          echo "::add-mask::$TOKEN"
-          {
-            echo "GIT_CONFIG_COUNT=1"
-            echo "GIT_CONFIG_KEY_0=url.https://x-access-token:${TOKEN}@github.com/ekd-akd/.insteadOf"
-            echo "GIT_CONFIG_VALUE_0=https://github.com/ekd-akd/"
-          } >> "$GITHUB_ENV"
-          echo "git credentials for github.com/ekd-akd configured for this job (source: $source)"
+        if: ${{ inputs.language == 'python' || inputs.commands != '' }}
+        uses: ekd-akd/.github/actions/private-deps@ci/concurrency
+        with:
+          token: ${{ secrets.ORG_PAT || secrets.SUBMODULE_TOKEN }}
 
       # Opt-in (auth-registry: true): the auth registry of ekd-akd/oauth for conformance tests. Uses the git
       # credentials exported by the step above (GIT_CONFIG_* in GITHUB_ENV, this job only). Fails closed: a
@@ -185,10 +197,19 @@ jobs:
 
       # ---- Python: ruff lint + format check, pytest when a suite exists --------
       - name: Set up uv
-        if: ${{ inputs.language == 'python' }}
+        if: ${{ inputs.language == 'python' || inputs.setup-uv }}
         uses: astral-sh/setup-uv@v10.4.0
         with:
-          python-version: ${{ inputs.python-version }}
+          python-version: ${{ inputs.language == 'python' && inputs.python-version || '' }}
+
+      # lock-tools: strict, locked install (a failing sync fails the job; the default path below swallows it).
+      - name: Install dependencies (locked)
+        if: ${{ inputs.language == 'python' && inputs.lock-tools }}
+        run: uv sync --locked
+
+      # In lock-tools mode every gate after the first runs even when an earlier one is red (`!cancelled()`), so
+      # one run shows all findings; in the default mode a red step stops the job as before. That is what the
+      # `(inputs.lock-tools && !cancelled() || success())` condition below says.
 
       # Lint only (respecting the repo's [tool.ruff] config). Format-enforcement
       # is intentionally NOT part of the baseline gate — adding it later is a
@@ -197,31 +218,49 @@ jobs:
         if: ${{ inputs.language == 'python' }}
         env:
           RUFF_VERSION: ${{ inputs.ruff-version }}
-        run: uvx "ruff@$RUFF_VERSION" check .
+          RUFF_PATHS: ${{ inputs.ruff-paths }}
+          LOCK_TOOLS: ${{ inputs.lock-tools }}
+        run: |
+          # shellcheck disable=SC2086 # RUFF_PATHS is a space separated list on purpose
+          if [ "$LOCK_TOOLS" = "true" ]; then uv run ruff check $RUFF_PATHS; else uvx "ruff@$RUFF_VERSION" check $RUFF_PATHS; fi
 
       # Opt-in (ruff-format: true): enforce formatting as a hard gate.
       - name: Ruff format check
-        if: ${{ inputs.language == 'python' && inputs.ruff-format }}
+        if: ${{ inputs.language == 'python' && inputs.ruff-format && (inputs.lock-tools && !cancelled() || success()) }}
         env:
           RUFF_VERSION: ${{ inputs.ruff-version }}
-        run: uvx "ruff@$RUFF_VERSION" format --check .
+          RUFF_PATHS: ${{ inputs.ruff-paths }}
+          LOCK_TOOLS: ${{ inputs.lock-tools }}
+        run: |
+          # shellcheck disable=SC2086 # RUFF_PATHS is a space separated list on purpose
+          if [ "$LOCK_TOOLS" = "true" ]; then uv run ruff format --check $RUFF_PATHS; else uvx "ruff@$RUFF_VERSION" format --check $RUFF_PATHS; fi
 
       # Opt-in (ty: true): run the `ty` type checker over ty-paths. Needs the
       # project's deps, so sync first. Path comes via env (never interpolate a
       # caller input straight into the run line).
       - name: Ty type check
-        if: ${{ inputs.language == 'python' && inputs.ty }}
+        if: ${{ inputs.language == 'python' && inputs.ty && (inputs.lock-tools && !cancelled() || success()) }}
         env:
           TY_PATHS: ${{ inputs.ty-paths }}
+          LOCK_TOOLS: ${{ inputs.lock-tools }}
         run: |
           set -euo pipefail
-          uv sync --all-extras --dev 2>/dev/null || uv sync 2>/dev/null || true
+          if [ "$LOCK_TOOLS" != "true" ]; then
+            uv sync --all-extras --dev 2>/dev/null || uv sync 2>/dev/null || true
+          fi
           uv run ty check $TY_PATHS
 
       - name: Pytest (only if a test suite is present)
-        if: ${{ inputs.language == 'python' }}
+        if: ${{ inputs.language == 'python' && (inputs.lock-tools && !cancelled() || success()) }}
+        env:
+          LOCK_TOOLS: ${{ inputs.lock-tools }}
         run: |
           set -euo pipefail
+          # lock-tools: the suite is part of the contract, run it without looking for it.
+          if [ "$LOCK_TOOLS" = "true" ]; then
+            uv run pytest
+            exit 0
+          fi
           # Detect a suite robustly: `ls a b c` exits non-zero if ANY glob is
           # unmatched, so it skipped real suites whenever only one naming
           # convention was present. compgen -G tests each pattern independently
@@ -242,6 +281,7 @@ jobs:
 
       - name: Install + lint + build + test
         if: ${{ inputs.language == 'node' }}
+        working-directory: ${{ inputs.working-directory }}
         run: |
           set -euo pipefail
           if [ -f pnpm-lock.yaml ]; then
@@ -270,3 +310,10 @@ jobs:
           set -euo pipefail
           test -n "$(ls -A)" || { echo "::error::repository is empty"; exit 1; }
           echo "static repo — no build/test, ok"
+
+      # ---- Repo-specific extra gates (input `commands`), last, same job ---------------------------------------
+      - name: Project commands
+        if: ${{ inputs.commands != '' && (inputs.lock-tools && !cancelled() || success()) }}
+        env:
+          COMMANDS: ${{ inputs.commands }}
+        run: bash -euo pipefail -c "$COMMANDS"

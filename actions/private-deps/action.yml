@@ -1,0 +1,86 @@
+name: Access to private ekd-akd dependencies
+description: >-
+  Gives the job a read token for private ekd-akd git dependencies (e.g. akd-auth), through job-scoped
+  GIT_CONFIG_* variables, so `uv sync` and `git clone https://github.com/ekd-akd/...` work. Nothing is written
+  to ~/.gitconfig. One implementation for the org workflows and the app repos; call it after checkout.
+inputs:
+  token:
+    description: >-
+      Fallback token, used when the host file below is missing or empty (GitHub-hosted runners). Pass
+      `${{ secrets.ORG_PAT || secrets.SUBMODULE_TOKEN }}`; on the Free plan these are empty in private repos.
+    required: false
+    default: ""
+  only-if-needed:
+    description: >-
+      "true": do nothing unless a pyproject.toml or uv.lock in the checkout declares a git dependency on
+      github.com/ekd-akd. "false": always set the credentials up.
+    required: false
+    default: "true"
+  fail-if-missing:
+    description: >-
+      "true": fail the step when no token is available. "false": only warn (a later `uv sync` or clone then
+      fails with the real error).
+    required: false
+    default: "false"
+  buildkit:
+    description: >-
+      "true": also export the token as PRIVATE_DEPS_TOKEN and set DOCKER_BUILDKIT=1, for
+      `docker build --secret id=github_token,env=PRIVATE_DEPS_TOKEN`.
+    required: false
+    default: "false"
+outputs:
+  source:
+    description: "where the token came from: host-file, secret, or empty when none was set up"
+    value: ${{ steps.setup.outputs.source }}
+runs:
+  using: composite
+  steps:
+    - name: Git credentials for private ekd-akd dependencies
+      id: setup
+      shell: bash
+      env:
+        INPUT_TOKEN: ${{ inputs.token }}
+        ONLY_IF_NEEDED: ${{ inputs.only-if-needed }}
+        FAIL_IF_MISSING: ${{ inputs.fail-if-missing }}
+        BUILDKIT: ${{ inputs.buildkit }}
+        # The self-hosted runners mount /etc/nuklaut read-only (ekd-akd/infra, docs/runner-private-deps.md), so
+        # no GitHub secret is needed in the consuming repo. First non-blank line of the file is the token.
+        TOKEN_FILE: /etc/nuklaut/secrets/private-deps-token
+      run: |
+        set -euo pipefail
+        if [ "$ONLY_IF_NEEDED" = "true" ] \
+          && ! git grep -q -E '(git\+|git = ")https://github\.com/ekd-akd/' -- '*pyproject.toml' '*uv.lock'; then
+          echo "no private ekd-akd git dependency — skipping"
+          exit 0
+        fi
+        token="" source=""
+        if [ -r "$TOKEN_FILE" ]; then
+          token="$(tr -d '\r' < "$TOKEN_FILE" | awk 'NF { print $1; exit }' || true)"
+          [ -z "$token" ] || source=host-file
+        fi
+        if [ -z "$token" ] && [ -n "$INPUT_TOKEN" ]; then
+          token="$INPUT_TOKEN"
+          source=secret
+        fi
+        if [ -z "$token" ]; then
+          message="no read token for the private ekd-akd repositories: neither $TOKEN_FILE on the runner nor a token input (ORG_PAT/SUBMODULE_TOKEN as a repo-level secret) reached this job"
+          if [ "$FAIL_IF_MISSING" = "true" ]; then
+            echo "::error::$message"
+            exit 1
+          fi
+          echo "::warning::$message; uv sync or a clone of a private repo will fail"
+          exit 0
+        fi
+        echo "::add-mask::$token"
+        {
+          # Job-scoped and limited to github.com/ekd-akd/: nothing lands in ~/.gitconfig.
+          echo "GIT_CONFIG_COUNT=1"
+          echo "GIT_CONFIG_KEY_0=url.https://x-access-token:${token}@github.com/ekd-akd/.insteadOf"
+          echo "GIT_CONFIG_VALUE_0=https://github.com/ekd-akd/"
+          if [ "$BUILDKIT" = "true" ]; then
+            echo "PRIVATE_DEPS_TOKEN=${token}"
+            echo "DOCKER_BUILDKIT=1"
+          fi
+        } >> "$GITHUB_ENV"
+        echo "source=${source}" >> "$GITHUB_OUTPUT"
+        echo "git credentials for github.com/ekd-akd configured for this job (source: ${source})"
