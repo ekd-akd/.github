@@ -6,8 +6,9 @@ description: >-
 inputs:
   token:
     description: >-
-      Fallback token, used when the host file below is missing or empty (GitHub-hosted runners). Pass
-      `${{ secrets.ORG_PAT || secrets.SUBMODULE_TOKEN }}`; on the Free plan these are empty in private repos.
+      Fallback token, used when the host file below is missing or empty (GitHub-hosted runners). Pass the
+      secrets ORG_PAT or SUBMODULE_TOKEN; on the Free plan these are empty in private repos. (No expression
+      syntax in this text: descriptions are evaluated as templates.)
     required: false
     default: ""
   only-if-needed:
