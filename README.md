@@ -132,6 +132,58 @@ jobs:
 App manifests live at `.nuklaut/deployment.yml` in the app repo (see the controller
 README in `ekd-akd/vps` for the manifest shape).
 
+### Superseded runs (concurrency)
+
+GitHub has no org-wide default for `concurrency`; every workflow file sets its own. Rules for the org:
+
+- **`ci.yml` cancels itself.** Its `ci` job carries a job-level `concurrency` group built from the caller's
+  workflow name, the ref and all inputs, with `cancel-in-progress` on. A caller that only calls `ci.yml` needs
+  nothing. Input `cancel-superseded: false` (or an expression such as
+  `${{ github.event_name == 'pull_request' }}`) switches it off, for callers whose main-branch run also deploys.
+- **A caller with its own extra jobs** (web build, e2e, a separate test workflow) adds a workflow-level block, so
+  the whole run is cancelled, not just the `ci` job:
+
+  ```yaml
+  concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}   # never start the group with `ci-reusable-`
+    cancel-in-progress: true
+  ```
+
+- **Never cancel** anything that pushes, tags, releases or deploys: image push to GHCR, `release.yml`,
+  `release-notes.yml`, `nuk-deploy.yml`, `nuk-apply.yml`, `migration-shadow-check.yml`, tag runs. Where tests and
+  a deploy share one workflow run, cancel only pull-request runs
+  (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`).
+- Same group string in a caller and in a workflow it calls cancels the running caller (`github.workflow` in a
+  called workflow is the caller's name), hence the `ci-reusable-` prefix above.
+
+Because the only central place for `concurrency` is a reusable workflow, a repo's CI should be a call of `ci.yml`
+rather than a copy of its steps. Inputs for the repos that used to carry their own CI:
+
+- `lock-tools: true` (python): `uv sync --locked`, then `uv run ruff` / `uv run ty` / `uv run pytest`, so the gates
+  run the versions from `uv.lock` (not `uvx ruff@<pin>`), a failing sync fails the job, and every gate runs even
+  when an earlier one is red.
+- `ruff-paths`, `working-directory` (node: package in a subdirectory), `setup-uv` (uv for `static` repos).
+- `commands`: repo-specific extra gates as a bash script, run last in the same job (generator drift, shellcheck,
+  docker build, manifest validation). Keep it to checks that have no input; it comes from the caller's own
+  workflow file, never from PR content.
+- The job is named `ci`, so a caller job `x` shows as the check `x / ci`.
+
+### `actions/private-deps` (composite action)
+
+One implementation of the read token for private `ekd-akd` git dependencies (host file on the self-hosted runner,
+else a token input), used by `ci.yml` and by app repos that call `uv sync` or `docker build` themselves:
+
+```yaml
+- uses: ekd-akd/.github/actions/private-deps@main
+  with:
+    token: ${{ secrets.ORG_PAT || secrets.SUBMODULE_TOKEN }}   # fallback when the host file is absent
+    only-if-needed: "true"     # skip unless pyproject/uv.lock declare a git dependency on ekd-akd (default)
+    fail-if-missing: "false"   # "true": fail the step without a token instead of warning
+    buildkit: "false"          # "true": also export PRIVATE_DEPS_TOKEN for `docker build --secret`
+```
+
+`nuk-deploy.yml` still carries its own copy for the image build (deploy path, not changed here).
+
 ### Private submodules
 
 `ci.yml`, `app-ci.yml` and `nuk-deploy.yml` can check out **private git submodules**
