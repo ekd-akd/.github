@@ -175,7 +175,7 @@ jobs:
       # (The implementation is the composite action below, shared with the app repos; @main like every org ref.)
       - name: Git credentials for private ekd-akd dependencies
         if: ${{ inputs.language == 'python' || inputs.commands != '' }}
-        uses: ekd-akd/.github/actions/private-deps@ci/concurrency
+        uses: ekd-akd/.github/actions/private-deps@main
         with:
           token: ${{ secrets.ORG_PAT || secrets.SUBMODULE_TOKEN }}
 
