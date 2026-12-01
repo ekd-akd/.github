@@ -18,6 +18,7 @@ Apps call these with `uses:` — they don't duplicate the logic.
 | `ci.yml` | `ubuntu-latest` (input `runs-on`, private AKD repos pass `["self-hosted", "akd"]`) | Minimum CI baseline: lint + test for `python` \| `node` \| `static`. Steps self-skip when their tooling is absent. Meant to be the required status check on `main`. |
 | `app-ci.yml` | `ubuntu-latest` | Build + push one or more images to `ghcr.io/ekd-akd/<repo>/<name>` from a JSON matrix. No runner needed — keeps image builds decoupled from the controller. |
 | `release.yml` | `[self-hosted, akd]` (override to `["ubuntu-latest"]` on public repos) | Conventional-commit, no-PR release: derive next version, stamp version files, commit `[skip ci]`, tag + GitHub release. |
+| `release-notes.yml` | `[self-hosted, akd]` (override to `["ubuntu-latest"]` on public repos) | Creates the GitHub release with generated notes for an existing tag, if it has none. Idempotent; never touches tags or commits. Also backfills releases for all existing SemVer tags (see [Release notes](#release-notes)). |
 | `nuk-apply.yml` | `[self-hosted, akd]` | Deploy-only: pull already-built GHCR images into the shared daemon, then `nuk apply`. |
 | `nuk-deploy.yml` | `[self-hosted, akd]` | Build + push + `nuk apply` in one shot (single-image apps). Writes per-app + org-shared env files. |
 | `nuk-preview.yml` | `[self-hosted, akd]` | Per-PR ephemeral preview stack at `pr-<n>.<base_host>`, cap-enforced, with a sticky PR comment. `deploy` / `teardown` / `cleanup` modes. |
@@ -48,6 +49,56 @@ Set these at **Org → Settings → Secrets and variables → Actions**; callers
 | `ORG_ANTHROPIC_API_KEY` | `nuk-deploy.yml` | Optional. Injected as `ANTHROPIC_API_KEY` into deployed apps. |
 
 The deploy workflows authenticate to GHCR with the built-in `GITHUB_TOKEN` — no PAT.
+
+## Release notes
+
+Every versioned repo gets a GitHub release with notes per `v*` tag. Two parts:
+
+1. **`release-notes.yml`** creates the release for an existing tag (previous tag = SemVer predecessor, `latest`
+   only for the highest stable tag, pre-release tags flagged) and can backfill all tags without a release,
+   oldest first. A tag that already has a release is never touched.
+2. **`templates/release.yml`** holds the note categories. Copy it to `.github/release.yml` in each repo: GitHub
+   reads it only there. Categories work on **labels**, not on `feat:`/`fix:` title prefixes, so use
+   `breaking`, `enhancement`, `bug`, `dependencies` (Dependabot sets it), `documentation`, `chore`/`ci`;
+   an unlabelled PR lands under "Weitere Änderungen" instead of disappearing.
+
+Pick the trigger by who creates the tag:
+
+| Tag is created by | Use |
+|---|---|
+| a human, a PAT or a signed tag (e.g. `ekd-akd/infra`) | `push: tags: ["v*"]` plus the dispatch backfill, as below |
+| the `GITHUB_TOKEN` (org `release.yml`, werkbank's `release.yml`) | `workflow_dispatch` backfill only. A tag pushed with the `GITHUB_TOKEN` triggers no workflow, and those workflows create the release themselves |
+
+```yaml
+# .github/workflows/release-notes.yml
+name: release-notes
+on:
+  push:
+    tags: ["v*"]            # drop this trigger where the GITHUB_TOKEN creates the tag
+  workflow_dispatch:
+    inputs:
+      backfill:
+        description: Create releases for all existing SemVer tags without one
+        type: boolean
+        default: false
+      dry-run:
+        description: Only show what would be created (notes are still generated and checked)
+        type: boolean
+        default: true
+permissions:
+  contents: write
+jobs:
+  notes:
+    uses: ekd-akd/.github/.github/workflows/release-notes.yml@main
+    with:
+      backfill: ${{ inputs.backfill == true }}
+      dry-run: ${{ format('{0}', inputs.dry-run) }}
+      # runs-on: '["ubuntu-latest"]'   # required for PUBLIC repos
+```
+
+`dry-run` is `auto` by default: a backfill is a dry run unless `dry-run: false`, a single tag is created for real.
+A backfill stamps all new releases with the date of the run (GitHub cannot set it) and fires `release` events;
+check the repo for `on: release` workflows first.
 
 ## Consuming from an app repo
 
