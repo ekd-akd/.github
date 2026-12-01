@@ -17,7 +17,7 @@ Apps call these with `uses:` — they don't duplicate the logic.
 |---|---|---|
 | `ci.yml` | `ubuntu-latest` (input `runs-on`, private AKD repos pass `["self-hosted", "akd"]`) | Minimum CI baseline: lint + test for `python` \| `node` \| `static`. Steps self-skip when their tooling is absent. Meant to be the required status check on `main`. |
 | `app-ci.yml` | `ubuntu-latest` | Build + push one or more images to `ghcr.io/ekd-akd/<repo>/<name>` from a JSON matrix. No runner needed — keeps image builds decoupled from the controller. |
-| `release.yml` | `[self-hosted, akd]` (override to `["ubuntu-latest"]` on public repos) | Conventional-commit, no-PR release: derive next version, stamp version files, commit `[skip ci]`, tag + GitHub release. |
+| `release.yml` | `[self-hosted, akd]` (override to `["ubuntu-latest"]` on public repos) | Conventional-commit, no-PR release: derive next version, stamp version files, commit `[skip ci]`, tag, then the GitHub release with grouped notes via `release-notes.yml`. |
 | `release-notes.yml` | `[self-hosted, akd]` (override to `["ubuntu-latest"]` on public repos) | Creates the GitHub release with generated notes for an existing tag, if it has none. Idempotent; never touches tags or commits. Also backfills releases for all existing SemVer tags (see [Release notes](#release-notes)). |
 | `nuk-apply.yml` | `[self-hosted, akd]` | Deploy-only: pull already-built GHCR images into the shared daemon, then `nuk apply`. |
 | `nuk-deploy.yml` | `[self-hosted, akd]` | Build + push + `nuk apply` in one shot (single-image apps). Writes per-app + org-shared env files. |
@@ -68,7 +68,7 @@ Pick the trigger by who creates the tag:
 | Tag is created by | Use |
 |---|---|
 | a human, a PAT or a signed tag (e.g. `ekd-akd/infra`) | `push: tags: ["v*"]` plus the dispatch backfill, as below |
-| the `GITHUB_TOKEN` (org `release.yml`, werkbank's `release.yml`) | `workflow_dispatch` backfill only. A tag pushed with the `GITHUB_TOKEN` triggers no workflow, and those workflows create the release themselves |
+| the `GITHUB_TOKEN` (org `release.yml`, werkbank's `release.yml`) | `workflow_dispatch` backfill only. A tag pushed with the `GITHUB_TOKEN` triggers no workflow; org `release.yml` calls `release-notes.yml` itself in the same run, and so should any other release workflow that pushes tags with the `GITHUB_TOKEN` |
 
 ```yaml
 # .github/workflows/release-notes.yml

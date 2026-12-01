@@ -34,7 +34,8 @@ name: release-notes (reusable)
 # Wann welcher Trigger:
 #   - Tag wird von Hand, per PAT oder mit signiertem Tag gepusht (z. B. ekd-akd/infra): Tag-Push-Trigger, wie oben.
 #   - Tag wird mit dem GITHUB_TOKEN gepusht (Org-`release.yml`, werkbank `release.yml`): ein solcher Push löst
-#     keinen Workflow aus, und `release.yml` legt das Release selbst an. Dort den Trigger `push: tags` weglassen
+#     keinen Workflow aus, und `release.yml` ruft diesen Workflow selbst im selben Lauf auf. Dort den Trigger
+#     `push: tags` weglassen
 #     und nur `workflow_dispatch` (Backfill) behalten; sonst streiten sich zwei Pfade um dasselbe Release.
 #
 # Inputs:

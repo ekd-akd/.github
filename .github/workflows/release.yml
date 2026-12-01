@@ -4,7 +4,7 @@ name: release (reusable, no-PR)
 #   1. derive the next version from conventional commits since the last tag,
 #   2. stamp it into the in-code version files (package.json / *.toml / *.py),
 #   3. commit that straight to main with [skip ci] (no PR),
-#   4. create the tag + GitHub release.
+#   4. create the tag, then the GitHub release with grouped notes by calling release-notes.yml.
 # No release PR, no auto-merge, no PAT. A GITHUB_TOKEN push to main does not
 # re-trigger workflows (and [skip ci] is belt-and-suspenders), so no loop.
 #
@@ -74,8 +74,6 @@ jobs:
       - name: Bootstrap first release when no tag exists
         id: bootstrap
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
           FILES: ${{ inputs.version-files }}
         run: |
           set -euo pipefail
@@ -104,11 +102,6 @@ jobs:
           git config user.email "release@a-kd.net"
           git tag "$TAG"
           git push origin "$TAG"
-          curl -fsSL -X POST \
-            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/releases" \
-            -d "$(TAG="$TAG" python3 -c 'import json,os; print(json.dumps({"tag_name":os.environ["TAG"],"name":os.environ["TAG"],"generate_release_notes":True}))')"
           { echo "released=true"; echo "tag=${TAG}"; } >> "$GITHUB_OUTPUT"
 
       # Conventional commits since the last tag -> next semver (dry run: compute
@@ -156,8 +149,6 @@ jobs:
         id: rel
         if: ${{ steps.bootstrap.outputs.released != 'true' && steps.final.outputs.tag != '' }}
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
           TAG: ${{ steps.final.outputs.tag }}
           VERSION: ${{ steps.final.outputs.version }}
           FILES: ${{ inputs.version-files }}
@@ -197,12 +188,17 @@ jobs:
           git tag "$TAG"
           git push origin "$TAG"
 
-          # Create the GitHub release via REST (no dependency on gh being on the
-          # self-hosted runner). generate_release_notes builds notes from history.
-          curl -fsSL -X POST \
-            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-            -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/releases" \
-            -d "$(python3 -c 'import json,os; print(json.dumps({"tag_name":os.environ["TAG"],"name":os.environ["TAG"],"generate_release_notes":True}))')"
-
           { echo "released=true"; echo "tag=${TAG}"; } >> "$GITHUB_OUTPUT"
+
+  # The GitHub release (grouped notes) is created by the shared release-notes workflow, so there is one
+  # code path for release notes across all repos. It runs after the tag is pushed and only creates a
+  # release for the existing tag; it never touches the tag.
+  notes:
+    needs: release
+    if: ${{ needs.release.outputs.released == 'true' }}
+    permissions:
+      contents: write
+    uses: ekd-akd/.github/.github/workflows/release-notes.yml@main
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      runs-on: ${{ inputs.runs-on }}
