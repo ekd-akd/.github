@@ -1,0 +1,248 @@
+name: release-notes (reusable)
+
+# Legt zu einem vorhandenen Tag ein GitHub-Release mit generierten Release Notes an, falls es noch keins gibt.
+# Idempotent: ein Tag mit Release wird nie angefasst. Tags, Commits und Branches werden nie verändert oder
+# angelegt (nur gelesen); das Release hängt immer an einem schon existierenden Tag.
+#
+# Einmal pro Tag (Tag-Push) und einmalig für alle vorhandenen Tags (Backfill, von Hand ausgelöst):
+#
+#   name: release-notes
+#   on:
+#     push:
+#       tags: ["v*"]
+#     workflow_dispatch:
+#       inputs:
+#         backfill:
+#           description: Releases für alle vorhandenen SemVer-Tags ohne Release anlegen
+#           type: boolean
+#           default: false
+#         dry-run:
+#           description: Nur anzeigen, nichts anlegen (Notes werden trotzdem erzeugt und geprüft)
+#           type: boolean
+#           default: true
+#   permissions:
+#     contents: write
+#   jobs:
+#     notes:
+#       uses: ekd-akd/.github/.github/workflows/release-notes.yml@main
+#       with:
+#         backfill: ${{ inputs.backfill == true }}
+#         dry-run: ${{ format('{0}', inputs.dry-run) }}
+#
+# Der Aufrufer muss `contents: write` vergeben (ein aufgerufener Workflow erbt höchstens, was der Aufrufer hat).
+#
+# Wann welcher Trigger:
+#   - Tag wird von Hand, per PAT oder mit signiertem Tag gepusht (z. B. ekd-akd/infra): Tag-Push-Trigger, wie oben.
+#   - Tag wird mit dem GITHUB_TOKEN gepusht (Org-`release.yml`, werkbank `release.yml`): ein solcher Push löst
+#     keinen Workflow aus, und `release.yml` legt das Release selbst an. Dort den Trigger `push: tags` weglassen
+#     und nur `workflow_dispatch` (Backfill) behalten; sonst streiten sich zwei Pfade um dasselbe Release.
+#
+# Inputs:
+#   tag      Tag, zu dem ein Release angelegt wird. Leer: der Tag des Tag-Push (`github.ref_name`). Ignoriert bei
+#            `backfill`. Ist es kein Tag `vMAJOR.MINOR.PATCH[-prerelease]`, scheitert der Lauf mit einer Meldung
+#            (kein stilles Überspringen), damit ein falscher Trigger auffällt.
+#   backfill Alle vorhandenen SemVer-Tags des Repos vom ältesten zum neuesten durchgehen; nur solche ohne Release.
+#   dry-run  'auto' (Standard, auch bei leerem Wert): Backfill läuft als Trockenlauf, ein einzelner Tag legt echt an.
+#            'true': nie anlegen. 'false': anlegen, auch beim Backfill. Notes werden im Trockenlauf trotzdem von
+#            GitHub erzeugt (lesend, ohne Wirkung) und in der Job-Summary gezeigt.
+#   runs-on  JSON-Array der Runner-Labels. Standard ist der AKD-Runner. ÖFFENTLICHE Repos MÜSSEN auf
+#            '["ubuntu-latest"]' stellen: der Runner lehnt Jobs öffentlicher Repos ab (allows_public_repositories=
+#            false), und er mountet docker.sock, ein Fork-PR dort könnte den Controller übernehmen.
+#
+# Kategorien der Notes kommen aus `.github/release.yml` im jeweiligen Repo (Vorlage: templates/release.yml);
+# GitHub liest sie vom Standard-Branch. Ohne die Datei erzeugt GitHub eine flache Liste.
+#
+# Was GitHub bei Backfill nicht kann: das Erstelldatum eines Releases setzen. Alle nachträglichen Releases tragen
+# das Datum des Laufs; deshalb läuft der Backfill vom ältesten zum neuesten Tag, damit die Reihenfolge stimmt.
+# Ein neu angelegtes Release löst `release`-Ereignisse aus (Benachrichtigungen für Beobachter, Workflows mit
+# `on: release`). Vor einem echten Backfill im Zielrepo nach solchen Triggern suchen.
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Tag, zu dem ein Release angelegt wird (leer = der Tag des Push-Ereignisses)
+        type: string
+        required: false
+        default: ''
+      backfill:
+        description: Alle vorhandenen SemVer-Tags ohne Release durchgehen (ältester zuerst)
+        type: boolean
+        required: false
+        default: false
+      dry-run:
+        description: "'auto' (Backfill = Trockenlauf, einzelner Tag = echt), 'true' oder 'false'"
+        type: string
+        required: false
+        default: auto
+      runs-on:
+        description: JSON array of runner labels. Public repos MUST override to '["ubuntu-latest"]'.
+        type: string
+        required: false
+        default: '["self-hosted", "akd"]'
+    outputs:
+      created:
+        description: Space-separated tags for which a release was created (empty in a dry run)
+        value: ${{ jobs.notes.outputs.created }}
+
+permissions:
+  contents: write
+
+jobs:
+  notes:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    outputs:
+      created: ${{ steps.run.outputs.created }}
+    steps:
+      # Kein Checkout: alles läuft über die REST-API, es wird nichts geklont und nichts gepusht.
+      - name: Releases anlegen
+        id: run
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          IN_TAG: ${{ inputs.tag }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          BACKFILL: ${{ inputs.backfill }}
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.error, urllib.request
+
+          API = "https://api.github.com"
+          REPO = os.environ["REPO"]
+          TOKEN = os.environ["GITHUB_TOKEN"]
+          SEMVER = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+          # GitHub lehnt Release-Bodies über 125000 Zeichen ab.
+          BODY_LIMIT = 120000
+
+
+          def fail(message):
+              print(f"::error::{message}")
+              sys.exit(1)
+
+
+          def call(method, path, payload=None):
+              """One REST call; returns (status, json). Any status other than 2xx, 404 and 422 aborts the run."""
+              req = urllib.request.Request(
+                  f"{API}{path}",
+                  method=method,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={
+                      "Authorization": f"Bearer {TOKEN}",
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "Content-Type": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as resp:
+                      return resp.status, json.loads(resp.read() or b"null")
+              except urllib.error.HTTPError as err:
+                  body = err.read().decode(errors="replace")
+                  if err.code in (404, 422):
+                      try:
+                          return err.code, json.loads(body or "null")
+                      except ValueError:
+                          return err.code, {"message": body[:400]}
+                  fail(f"{method} {path} -> HTTP {err.code}: {body[:400]}")
+
+
+          def paged(path):
+              items, page = [], 1
+              while True:
+                  sep = "&" if "?" in path else "?"
+                  _, chunk = call("GET", f"{path}{sep}per_page=100&page={page}")
+                  items += chunk
+                  if len(chunk) < 100:
+                      return items
+                  page += 1
+
+
+          def key(tag):
+              """Sort key by SemVer precedence: a pre-release sorts before its release (SemVer §11)."""
+              major, minor, patch, pre = SEMVER.match(tag).groups()
+              if pre is None:
+                  pre_key = (1,)
+              else:
+                  pre_key = (0, *((0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".")))
+              return (int(major), int(minor), int(patch), pre_key)
+
+
+          tags = sorted((t["name"] for t in paged(f"/repos/{REPO}/tags") if SEMVER.match(t["name"])), key=key)
+          if not tags:
+              fail("no tag of the form vMAJOR.MINOR.PATCH in this repository")
+          stable = [t for t in tags if SEMVER.match(t).group(4) is None]
+          highest = stable[-1] if stable else None
+
+          backfill = os.environ["BACKFILL"] == "true"
+          dry_arg = (os.environ["DRY_RUN"] or "auto").lower()
+          if dry_arg not in ("auto", "true", "false"):
+              fail(f"dry-run must be 'auto', 'true' or 'false', got '{dry_arg}'")
+          dry = (backfill if dry_arg == "auto" else dry_arg == "true")
+
+          if backfill:
+              wanted = tags
+          else:
+              tag = os.environ["IN_TAG"] or (os.environ["REF_NAME"] if os.environ["REF_TYPE"] == "tag" else "")
+              if not tag:
+                  fail("no tag given: start this workflow from a tag push, or pass `tag`, or use `backfill`")
+              if tag not in tags:
+                  fail(f"'{tag}' is not an existing tag vMAJOR.MINOR.PATCH[-prerelease] of {REPO}")
+              wanted = [tag]
+
+          # Vorhandene Releases (Entwürfe eingeschlossen) einmal laden: gilt für Einzel- wie Backfill-Lauf.
+          have = {r["tag_name"] for r in paged(f"/repos/{REPO}/releases")}
+
+          created, lines = [], []
+          for tag in wanted:
+              if tag in have:
+                  lines.append(f"| {tag} | exists, left untouched | |")
+                  continue
+              prerelease = SEMVER.match(tag).group(4) is not None
+              # Der Vorgänger in SemVer-Reihenfolge, nicht in Erstellungsreihenfolge: GitHubs eigene Wahl kippt bei
+              # Hotfix-Tags auf alten Linien und bei nachträglich gesetzten Tags. Ein stabiler Tag vergleicht gegen
+              # den vorigen stabilen (seine Notes enthalten die der Release Candidates), ein Pre-Release gegen den
+              # unmittelbaren Vorgänger. Der erste Tag hat keinen.
+              pool = tags if prerelease else stable
+              idx = pool.index(tag)
+              prev = pool[idx - 1] if idx > 0 else None
+              payload = {"tag_name": tag}
+              if prev:
+                  payload["previous_tag_name"] = prev
+              status, notes = call("POST", f"/repos/{REPO}/releases/generate-notes", payload)
+              if status != 200:
+                  fail(f"generate-notes for {tag} failed (HTTP {status}): {json.dumps(notes)[:400]}")
+              body = notes["body"]
+              if len(body) > BODY_LIMIT:
+                  body = body[:BODY_LIMIT] + "\n\n_(Notes gekürzt: zu lang für ein GitHub-Release.)_"
+              latest = (tag == highest)
+              note = f"previous {prev or 'none'}, " + ("latest" if latest else "prerelease" if prerelease else "not latest")
+              if dry:
+                  head = " / ".join(l.strip("* ") for l in body.splitlines() if l.startswith("* "))[:200]
+                  lines.append(f"| {tag} | dry run, would create ({note}) | {head} |")
+                  continue
+              status, rel = call("POST", f"/repos/{REPO}/releases", {
+                  "tag_name": tag,
+                  "name": notes.get("name") or tag,
+                  "body": body,
+                  "prerelease": prerelease,
+                  "make_latest": "true" if latest else "false",
+                  "generate_release_notes": False,
+              })
+              if status == 422 and any(e.get("code") == "already_exists" for e in (rel or {}).get("errors", [])):
+                  # Ein zweiter Pfad war schneller (z. B. Org-`release.yml`): das ist kein Fehler.
+                  lines.append(f"| {tag} | created concurrently by another run | |")
+                  continue
+              if status != 201:
+                  fail(f"creating the release for {tag} failed (HTTP {status}): {json.dumps(rel)[:400]}")
+              created.append(tag)
+              lines.append(f"| {tag} | created ({note}) | {rel['html_url']} |")
+
+          summary = ["### release-notes" + (" (dry run)" if dry else ""), "", "| tag | result | detail |", "|---|---|---|", *lines]
+          print("\n".join(summary))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+              fh.write("\n".join(summary) + "\n")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"created={' '.join(created)}\n")
+          PY
