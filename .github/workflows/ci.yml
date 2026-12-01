@@ -87,6 +87,15 @@ on:
         type: string
         required: false
         default: '["ubuntu-latest"]'
+      cancel-superseded:
+        # Default on: a newer run of the same caller workflow on the same ref cancels this job in an older,
+        # still-running run, so three quick merges to main cost one full CI run, not three. Callers whose
+        # main-branch run also carries a deploy (akd-digital) pass
+        # `${{ github.event_name == 'pull_request' }}` so only PR runs are cancelled.
+        description: "cancel this job in older runs of the same caller workflow and ref"
+        type: boolean
+        required: false
+        default: true
     secrets:
       SUBMODULE_TOKEN:
         description: "Token with contents:read on the private submodule repos; set as a repo secret in the caller"
@@ -103,6 +112,18 @@ permissions:
 jobs:
   ci:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
+    # Job level, not workflow level, on purpose (measured on a test repo, see the PR):
+    #  - `github` is the CALLER's context here, so `github.workflow` is the caller's workflow name and
+    #    `github.ref` its ref. Branches, PRs and tags therefore never cancel each other.
+    #  - A caller may call this workflow more than once in one run (akd-auth: py3.14 + py3.12; akd-digital:
+    #    python + node). A group without the inputs would make the sibling calls cancel each other, so the
+    #    group lists every input: only two calls with identical inputs share a group, and those are duplicates.
+    #  - It only covers this job. A caller's own extra jobs (web, e2e, ...) need a workflow-level
+    #    `concurrency:` in the caller; use a group that does not start with `ci-reusable-` (same group in
+    #    caller and callee deadlocks and cancels the running caller).
+    concurrency:
+      group: ci-reusable-${{ github.workflow }}-${{ github.ref }}-${{ inputs.language }}-${{ inputs.python-version }}-${{ inputs.node-version }}-${{ inputs.ruff-format }}-${{ inputs.ty }}-${{ inputs.ty-paths }}-${{ inputs.ruff-version }}-${{ inputs.auth-registry }}-${{ inputs.submodules }}-${{ inputs.runs-on }}
+      cancel-in-progress: ${{ inputs.cancel-superseded }}
     steps:
       - uses: actions/checkout@v7
         with:

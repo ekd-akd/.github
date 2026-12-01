@@ -131,6 +131,30 @@ jobs:
 App manifests live at `.nuklaut/deployment.yml` in the app repo (see the controller
 README in `ekd-akd/vps` for the manifest shape).
 
+### Superseded runs (concurrency)
+
+GitHub has no org-wide default for `concurrency`; every workflow file sets its own. Rules for the org:
+
+- **`ci.yml` cancels itself.** Its `ci` job carries a job-level `concurrency` group built from the caller's
+  workflow name, the ref and all inputs, with `cancel-in-progress` on. A caller that only calls `ci.yml` needs
+  nothing. Input `cancel-superseded: false` (or an expression such as
+  `${{ github.event_name == 'pull_request' }}`) switches it off, for callers whose main-branch run also deploys.
+- **A caller with its own extra jobs** (web build, e2e, a separate test workflow) adds a workflow-level block, so
+  the whole run is cancelled, not just the `ci` job:
+
+  ```yaml
+  concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}   # never start the group with `ci-reusable-`
+    cancel-in-progress: true
+  ```
+
+- **Never cancel** anything that pushes, tags, releases or deploys: image push to GHCR, `release.yml`,
+  `release-notes.yml`, `nuk-deploy.yml`, `nuk-apply.yml`, `migration-shadow-check.yml`, tag runs. Where tests and
+  a deploy share one workflow run, cancel only pull-request runs
+  (`cancel-in-progress: ${{ github.event_name == 'pull_request' }}`).
+- Same group string in a caller and in a workflow it calls cancels the running caller (`github.workflow` in a
+  called workflow is the caller's name), hence the `ci-reusable-` prefix above.
+
 ### Private submodules
 
 `ci.yml`, `app-ci.yml` and `nuk-deploy.yml` can check out **private git submodules**
