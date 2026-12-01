@@ -49,8 +49,11 @@ name: release-notes (reusable)
 #            '["ubuntu-latest"]' stellen: der Runner lehnt Jobs öffentlicher Repos ab (allows_public_repositories=
 #            false), und er mountet docker.sock, ein Fork-PR dort könnte den Controller übernehmen.
 #
-# Kategorien der Notes kommen aus `.github/release.yml` im jeweiligen Repo (Vorlage: templates/release.yml);
-# GitHub liest sie vom Standard-Branch. Ohne die Datei erzeugt GitHub eine flache Liste.
+# Die Notes werden hier nach dem Conventional-Commit-Präfix des PR-Titels gruppiert (Inkompatible Änderungen
+# `feat!:`, Neue Funktionen `feat`, Fehlerbehebungen `fix`, Abhängigkeiten = Dependabot oder `(deps)`, Dokumentation
+# `docs`, Wartung `chore`/`ci`/`build`/`refactor`/`test`/`perf`/`style`/`revert`, sonst Weitere Änderungen). Kein
+# `.github/release.yml` und keine Labels je Repo nötig. Hat ein Repo selbst ein `.github/release.yml`, liefert GitHub
+# schon eigene `###`-Überschriften und der Body bleibt unverändert; ebenso bei nur einem Eintrag.
 #
 # Was GitHub bei Backfill nicht kann: das Erstelldatum eines Releases setzen. Alle nachträglichen Releases tragen
 # das Datum des Laufs; deshalb läuft der Backfill vom ältesten zum neuesten Tag, damit die Reihenfolge stimmt.
@@ -169,6 +172,52 @@ jobs:
               return (int(major), int(minor), int(patch), pre_key)
 
 
+          # Gruppierung der Notes nach Conventional-Commit-Präfix des PR-Titels, Dependabot als eigene Gruppe. Das
+          # geschieht hier zentral, weil GitHubs eigene Kategorien nur nach Labels und nur aus einer Datei im
+          # jeweiligen Repo arbeiten, und kaum ein PR ein Label trägt. Hat ein Repo selbst ein `.github/release.yml`,
+          # liefert GitHub schon `###`-Überschriften: dann bleibt der Body unangetastet.
+          ENTRY = re.compile(r"^\* (?P<title>.+) by @(?P<author>\S+) in \S+$")
+          PREFIX = re.compile(r"^(?P<type>[A-Za-z]+)(?:\((?P<scope>[^)]*)\))?(?P<bang>!)?:\s")
+          WARTUNG = "Wartung"
+          TYPES = {"feat": "Neue Funktionen", "fix": "Fehlerbehebungen", "docs": "Dokumentation"}
+          TYPES.update({t: WARTUNG for t in ("chore", "ci", "build", "refactor", "test", "perf", "style", "revert")})
+          ORDER = ["Inkompatible Änderungen", "Neue Funktionen", "Fehlerbehebungen", "Abhängigkeiten", "Dokumentation", WARTUNG, "Weitere Änderungen"]
+
+
+          def category(line):
+              entry = ENTRY.match(line)
+              if entry is None:
+                  return "Weitere Änderungen"
+              prefix = PREFIX.match(entry["title"])
+              if prefix and prefix["bang"]:
+                  return "Inkompatible Änderungen"
+              if entry["author"].lower().startswith("dependabot") or (prefix and (prefix["scope"] or "").lower() == "deps"):
+                  return "Abhängigkeiten"
+              return TYPES.get(prefix["type"].lower(), "Weitere Änderungen") if prefix else "Weitere Änderungen"
+
+
+          def group(body):
+              lines = body.splitlines()
+              if "## What's Changed" not in lines:
+                  return body
+              start = lines.index("## What's Changed")
+              end = start + 1
+              while end < len(lines) and not lines[end].startswith(("#", "**")):
+                  end += 1
+              section = [l for l in lines[start + 1:end] if l.strip()]
+              # Eine unbekannte Form (Fließtext, eigene Überschriften) oder ein einzelner Eintrag bleibt, wie er ist.
+              if len(section) < 2 or not all(l.startswith("* ") for l in section):
+                  return body
+              groups = {}
+              for line in section:
+                  groups.setdefault(category(line), []).append(line)
+              out = lines[:start + 1]
+              for name in ORDER:
+                  if name in groups:
+                      out += ["", f"### {name}", *groups[name]]
+              return "\n".join(out + [""] + lines[end:]) + "\n"
+
+
           tags = sorted((t["name"] for t in paged(f"/repos/{REPO}/tags") if SEMVER.match(t["name"])), key=key)
           if not tags:
               fail("no tag of the form vMAJOR.MINOR.PATCH in this repository")
@@ -213,7 +262,7 @@ jobs:
               status, notes = call("POST", f"/repos/{REPO}/releases/generate-notes", payload)
               if status != 200:
                   fail(f"generate-notes for {tag} failed (HTTP {status}): {json.dumps(notes)[:400]}")
-              body = notes["body"]
+              body = group(notes["body"])
               if len(body) > BODY_LIMIT:
                   body = body[:BODY_LIMIT] + "\n\n_(Notes gekürzt: zu lang für ein GitHub-Release.)_"
               latest = (tag == highest)

@@ -52,15 +52,16 @@ The deploy workflows authenticate to GHCR with the built-in `GITHUB_TOKEN` — n
 
 ## Release notes
 
-Every versioned repo gets a GitHub release with notes per `v*` tag. Two parts:
+Every versioned repo gets a GitHub release with notes per `v*` tag. **`release-notes.yml`** creates the release
+for an existing tag (previous tag = SemVer predecessor, `latest` only for the highest stable tag, pre-release
+tags flagged) and can backfill all tags without a release, oldest first. A tag that already has a release is
+never touched.
 
-1. **`release-notes.yml`** creates the release for an existing tag (previous tag = SemVer predecessor, `latest`
-   only for the highest stable tag, pre-release tags flagged) and can backfill all tags without a release,
-   oldest first. A tag that already has a release is never touched.
-2. **`templates/release.yml`** holds the note categories. Copy it to `.github/release.yml` in each repo: GitHub
-   reads it only there. Categories work on **labels**, not on `feat:`/`fix:` title prefixes, so use
-   `breaking`, `enhancement`, `bug`, `dependencies` (Dependabot sets it), `documentation`, `chore`/`ci`;
-   an unlabelled PR lands under "Weitere Änderungen" instead of disappearing.
+The notes are grouped centrally by the Conventional-Commit prefix of each PR title (`feat!:` breaking, `feat`,
+`fix`, Dependabot / `(deps)`, `docs`, `chore`/`ci`/`build`/`refactor`/`test`/`perf`/`style`/`revert`, everything
+else under "Weitere Änderungen"). No per-repo `.github/release.yml` and no labels needed: GitHub's own categories
+only work on labels from a file in each repo, and PRs here are rarely labelled. A repo that does ship its own
+`.github/release.yml` keeps GitHub's categories untouched.
 
 Pick the trigger by who creates the tag:
 
