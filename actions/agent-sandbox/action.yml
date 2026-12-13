@@ -1,0 +1,100 @@
+name: Agent in a sandbox
+description: >-
+  Runs a coding agent (claude or opencode) as the unprivileged user nobody on a copy of the checkout and returns
+  the changes as a patch. The agent gets its model credential and nothing else: no GitHub token, no Docker socket,
+  no host keys. The agent binary is pinned by version and SHA256 and verified before it runs. A gate command then
+  runs on the result, also as nobody. The patch is taken by root against a separate git directory, so nothing the
+  agent writes to the copy's .git can run with root rights. Needs a self-hosted Linux runner with setpriv, git and
+  uv; run it after a checkout with persist-credentials set to false.
+inputs:
+  agent:
+    description: "claude (claude -p, subscription token) or opencode (opencode run, Ollama Cloud)"
+    required: true
+  agent-version:
+    description: >-
+      Override of the pinned agent version. Requires agent-sha256. Empty: the version pinned in sandbox.py.
+    required: false
+    default: ""
+  agent-sha256:
+    description: "SHA256 of the downloaded file (for opencode: of the tar.gz). Required together with agent-version or agent-url."
+    required: false
+    default: ""
+  agent-url:
+    description: >-
+      Override of the download URL (https, or file for tests). Requires agent-sha256; the file is verified like
+      the pinned one. Used to run a stand-in agent in tests.
+    required: false
+    default: ""
+  prompt-file:
+    description: "Path to a file with the prompt. Passed to the agent as its task."
+    required: true
+  model:
+    description: "Model name: a Claude model for claude, an Ollama Cloud model name (without provider prefix) for opencode"
+    required: true
+  credential-name:
+    description: >-
+      Name of the environment variable that holds the model credential in the job environment: exactly
+      CLAUDE_CODE_OAUTH_TOKEN for claude, OLLAMA_API_KEY for opencode. Any other name is refused. The caller
+      decrypts and masks the value before this step.
+    required: true
+  gate-command:
+    description: "Shell command that runs in the changed copy as nobody after the agent; exit code 0 means passed."
+    required: true
+  work-dir:
+    description: "Directory for the copy, the agent binary, the sandbox home and the patch. Must not exist yet. Default: agent-sandbox below the runner temp directory."
+    required: false
+    default: ""
+  standards-path:
+    description: "Optional directory (e.g. a checkout of the standards) to place read-only next to the copy."
+    required: false
+    default: ""
+  max-turns:
+    description: "Turn limit for the claude agent."
+    required: false
+    default: "60"
+  timeout-minutes:
+    description: "Time limit per process (agent, gate). The process group is killed when it runs out."
+    required: false
+    default: "30"
+outputs:
+  patch:
+    description: "Path of the patch file (empty when the agent failed). An empty file means the agent changed nothing."
+    value: ${{ steps.run.outputs.patch }}
+  gate:
+    description: "passed or failed; failed also when the agent itself failed"
+    value: ${{ steps.run.outputs.gate }}
+  exit-code:
+    description: "Exit code of the agent (2: the sandbox refused to start)"
+    value: ${{ steps.run.outputs.exit-code }}
+runs:
+  using: composite
+  steps:
+    - name: Run the agent as nobody and collect the patch
+      id: run
+      shell: bash
+      env:
+        SANDBOX_AGENT: ${{ inputs.agent }}
+        SANDBOX_AGENT_VERSION: ${{ inputs.agent-version }}
+        SANDBOX_AGENT_SHA256: ${{ inputs.agent-sha256 }}
+        SANDBOX_AGENT_URL: ${{ inputs.agent-url }}
+        SANDBOX_PROMPT_FILE: ${{ inputs.prompt-file }}
+        SANDBOX_MODEL: ${{ inputs.model }}
+        SANDBOX_CREDENTIAL_NAME: ${{ inputs.credential-name }}
+        SANDBOX_GATE_COMMAND: ${{ inputs.gate-command }}
+        SANDBOX_WORK_DIR: ${{ inputs.work-dir }}
+        SANDBOX_STANDARDS: ${{ inputs.standards-path }}
+        SANDBOX_MAX_TURNS: ${{ inputs.max-turns }}
+        SANDBOX_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
+        SANDBOX_WORKSPACE: ${{ github.workspace }}
+        # The runner image stays as it is: system Python, uv caches and environment below the temp directory.
+        # The agent never sees any of this; sandbox.py builds its environment from scratch.
+        UV_CACHE_DIR: ${{ runner.temp }}/agent-sandbox-tool/cache
+        UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/agent-sandbox-tool/venv
+        UV_PYTHON_DOWNLOADS: never
+        PYTHONDONTWRITEBYTECODE: "1"
+        XDG_CACHE_HOME: ${{ runner.temp }}/agent-sandbox-tool/xdg
+      run: |
+        set -euo pipefail
+        UV_PYTHON="$(command -v python3)"
+        export UV_PYTHON
+        uv run --frozen --no-dev --project "$GITHUB_ACTION_PATH" python "$GITHUB_ACTION_PATH/sandbox.py"

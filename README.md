@@ -23,8 +23,21 @@ Apps call these with `uses:` — they don't duplicate the logic.
 | `nuk-deploy.yml` | `[self-hosted, akd]` | Build + push + `nuk apply` in one shot (single-image apps). Writes per-app + org-shared env files. |
 | `nuk-preview.yml` | `[self-hosted, akd]` | Per-PR ephemeral preview stack at `pr-<n>.<base_host>`, cap-enforced, with a sticky PR comment. `deploy` / `teardown` / `cleanup` modes. |
 | `migration-shadow-check.yml` | `[self-hosted, akd]` | Pre-deploy safety gate: shadow-migrate a snapshot of the **live** controller Postgres and fail if rows are lost. |
+| `stand-next.yml` | `[self-hosted, akd]` (input `runs-on`) | Stand action: from the status report (`bartixcloud/workflows`, `stand report`) pick the next step, plan an approved spec or build an approved plan, deliver the result as one PR (`stand/plan-*`, `stand/bau-*`). Jobs `report`, `waehle` (Pax agent without a shell, Ollama Cloud), `bau` (agent as `nobody`), `veroeffentlichen` (checked patch, App token). Called by `workflow_dispatch` in the target repo; no GitHub secrets, values come sops-encrypted from the repo (`secrets/stand.enc.env`). Outputs `aktion` (`planen`, `bauen`, `belegt`, `keine`) and `pr-url`. |
 
 `actions/calver/` is a pure composite action that computes a `YYYY.MM.N` CalVer from git tags.
+
+`actions/agent-sandbox/` runs a coding agent (`claude -p` or `opencode run`, binary pinned by version and SHA256) as the
+unprivileged user `nobody` on a copy of the checkout and returns the changes as a patch. The agent gets only its model
+credential, never a GitHub token. For self-hosted Linux runners; unit tests: `uv run --project actions/agent-sandbox pytest actions/agent-sandbox/tests`.
+
+`actions/stand-publish/` checks a patch (paths, symlinks, binaries, document headers, size), creates `stand/plan-<spec>` or
+`stand/bau-<plan>`, applies the patch and opens the PR with the token of a GitHub App (PRs opened with `GITHUB_TOKEN`
+start no workflows). No agent, no GitHub secrets. Unit tests: `uv run --project actions/stand-publish pytest actions/stand-publish/tests`.
+
+`actions/python-toolcache/` and `actions/sops-env/` are small helpers of the stand workflow: the first keeps Python caches
+and a toolcache entry below the runner temp directory (setup-python has no build for Debian 13), the second decrypts values
+of a sops dotenv file with the box's age key into the job environment (masked), instead of GitHub secrets.
 
 ## Runner model
 

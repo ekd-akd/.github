@@ -1,0 +1,142 @@
+[project]
+name = "agent-sandbox"
+version = "0.1.0"
+description = "Runs a coding agent as an unprivileged process on a copy of a checkout and returns the diff."
+requires-python = ">=3.13"
+dependencies = ["pydantic>=2.9"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8", "ty>=0.0.1"]
+
+[tool.uv]
+# A script directory for a composite action, not an installable package.
+package = false
+
+[tool.ruff]
+line-length = 120                 # VARIANT: 100 for lean projects, 120 default
+target-version = "py313"
+src = [".", "tests"]
+exclude = [".git", ".venv", "build", "dist", "__pycache__"]
+
+[tool.ruff.lint]
+preview = true
+select = [
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "F",      # pyflakes
+    "I",      # isort
+    "TID",    # flake8-tidy-imports — bans relative imports below
+    "TC",    # flake8-type-checking
+    "BLE",    # blind-except
+    "TRY",    # tryceratops — exception antipatterns
+    "EM",     # flake8-errmsg — error messages on their own line
+    "RSE",    # flake8-raise
+    "N",      # pep8-naming
+    "UP",     # pyupgrade
+    "B",      # flake8-bugbear
+    "A",      # flake8-builtins shadowing
+    "C4",     # flake8-comprehensions
+    "complex-structure",  # mccabe complexity (was C901)
+    "SIM",    # flake8-simplify
+    "RUF",    # ruff-specific rules
+    "PL",     # pylint
+    "PIE",    # flake8-pie
+    "PERF",   # perflint
+    "FURB",   # refurb
+    "RET",    # flake8-return
+    "DTZ",    # flake8-datetimez — ban naive datetimes
+    "any-type", # ban `Any` in annotations (Pydantic-everywhere policy) (was ANN401)
+    "FIX",    # flake8-fixme — flag TODO/FIXME so they don't rot
+    "ERA",    # eradicate — no commented-out code
+    "T10",    # flake8-debugger — no breakpoints
+    "PTH",    # flake8-use-pathlib
+    "LOG",    # flake8-logging
+    "G",      # flake8-logging-format
+    "PT",     # flake8-pytest-style
+    "D",      # pydocstyle
+    "S",      # flake8-bandit — security
+    "FLY",    # flynt — prefer f-strings
+    "ARG",    # flake8-unused-arguments
+    "blanket-type-ignore", # ban blanket `type: ignore` (was PGH003)
+    "blanket-noqa", # require specific noqa codes (was PGH004)
+    # VARIANT(api): add "FAST" — fastapi best practices
+]
+ignore = [
+    "import-outside-top-level", # import-outside-top-level — needed for circular-import workarounds, lazy loading
+    "unused-suppression-comment",  # unused-noqa — false positives across plugin versions
+]
+
+# Pydantic-everywhere policy (enforced by review, supported by lint):
+#   - No `dict`, `list[dict]`, or `Any` crossing public function boundaries.
+#   - Construct Pydantic models at the call site; pass them, not unpacked kwargs.
+#   - ANN401 above blocks `Any`. The rest is enforced in code review and ty.
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 5
+max-positional-args = 5
+max-statements = 50
+max-branches = 12
+max-returns = 6
+max-nested-blocks = 5
+
+[tool.ruff.lint.per-file-ignores]
+# Tests get to be pragmatic: asserts, magic numbers, non-public docstrings,
+# and security-style checks that make no sense for fixtures.
+"tests/**/*.py" = [
+    "assert",    # assert
+    "banned-api",  # banned-api in tests
+    "magic-value-comparison", # magic numbers in test data
+    "unused-self", # method could be a function — fixtures don't need self
+    "undocumented-public-module",    # missing module docstring
+    "undocumented-public-method",    # missing class/method docstring
+    "undocumented-public-function",    # missing function docstring
+    "undocumented-public-package",    # missing package docstring
+    "S",       # bandit broad
+    "ARG",     # unused fixtures look like unused args
+    "commented-out-code",  # commented-out test cases
+    "PLC",     # pylint convention — too noisy in tests
+    "SIM",     # simplify — readability of tests > brevity
+    "TRY",     # tryceratops — tests inspect raises directly
+    "RET",     # return style
+    "unused-async",  # async test funcs without await (was RUF029)
+    "PT",      # pytest-style — when intentional
+]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-pytest-style]
+# Force `pytest.raises(..., match=...)` for these — bare raises hide regressions.
+raises-extend-require-match-for = [
+    "pydantic.ValidationError",
+    "pydantic_core._pydantic_core.ValidationError",
+    "AttributeError",
+    "FileNotFoundError",
+    "asyncio.CancelledError",
+]
+
+# Python 3.14 (PEP 649): ruff treats every annotation as deferred and would move
+# Pydantic field types into `if TYPE_CHECKING:` blocks — which breaks Pydantic at
+# runtime. Pydantic-everywhere makes these bases runtime-evaluated org-wide.
+# Caveat: ruff only sees subclasses defined in the same module; keep a model's
+# subclasses next to their first-party base.
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel", "sqlmodel.SQLModel"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ty.rules]
+import-not-found = "error"
+unresolved-reference = "error"
+invalid-assignment = "error"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = ["-v", "--strict-markers"]
+filterwarnings = ["error::DeprecationWarning"]

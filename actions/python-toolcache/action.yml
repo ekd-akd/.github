@@ -1,0 +1,62 @@
+name: Python toolcache below the runner temp directory
+description: >-
+  Makes actions that call actions/setup-python (for example pydantic/pax-action) work on the akd runners and keeps
+  every cache and state file below the runner temp directory. The runners are Debian 13 containers; setup-python
+  has no build for that system, and the runner image must stay as it is. The action registers the system Python
+  as a toolcache entry (a venv, because the system Python is externally managed) and exports the cache paths for
+  all later steps of the job. It cannot set RUNNER_TOOL_CACHE: the runner does not let a job change it through
+  GITHUB_ENV. The step that calls setup-python (or an action that does) must carry the variable RUNNER_TOOL_CACHE,
+  set to the output `toolcache` of this action (the toolcache directory below the runner temp directory), in its own env.
+inputs:
+  mit-venv:
+    description: >-
+      true: register the system Python in the toolcache (for setup-python). false: only export the cache paths
+      (for jobs that never call setup-python, for example one that lets uv download its own Python).
+    required: false
+    default: "true"
+outputs:
+  stamp:
+    description: "Path of a file created now; `find \"$HOME\" -newer <stamp>` after the job shows writes outside the temp directory."
+    value: ${{ steps.einrichten.outputs.stamp }}
+  toolcache:
+    description: "Path of the toolcache directory (give it to the step that calls setup-python as RUNNER_TOOL_CACHE)."
+    value: ${{ steps.einrichten.outputs.toolcache }}
+runs:
+  using: composite
+  steps:
+    - name: Toolcache and caches below the temp directory
+      id: einrichten
+      shell: bash
+      env:
+        MIT_VENV: ${{ inputs.mit-venv }}
+        TEMP_DIR: ${{ runner.temp }}
+        # uv itself runs in this step already: its cache must not end up below $HOME either.
+        UV_CACHE_DIR: ${{ runner.temp }}/cache/uv
+      run: |
+        set -euo pipefail
+        case "$MIT_VENV" in true|false) ;; *) echo "::error::mit-venv muss true oder false sein"; exit 1 ;; esac
+        stamp="$TEMP_DIR/python-toolcache.stamp"
+        touch "$stamp"
+        toolcache="$TEMP_DIR/toolcache"
+        if [ "$MIT_VENV" = true ]; then
+          # The toolcache entry setup-python looks for: <tool>/Python/<version>/x64 and the .complete marker.
+          version="$(/usr/bin/python3 -c 'import platform; print(platform.python_version())')"
+          ziel="$toolcache/Python/$version/x64"
+          uv venv --seed --python /usr/bin/python3 "$ziel"
+          touch "$ziel.complete"
+        fi
+        {
+          echo "AGENT_TOOLSDIRECTORY=$toolcache"
+          echo "UV_CACHE_DIR=$TEMP_DIR/cache/uv"
+          echo "UV_PYTHON_INSTALL_DIR=$TEMP_DIR/uv-python"
+          echo "PIP_CACHE_DIR=$TEMP_DIR/cache/pip"
+          echo "XDG_CACHE_HOME=$TEMP_DIR/cache/xdg"
+          echo "PYTHONDONTWRITEBYTECODE=1"
+          # Pydantic AI checks for a newer version once a day and prints a banner; both write below $HOME.
+          echo "PYDANTIC_AI_NO_VERSION_CHECK=1"
+          echo "PYDANTIC_AI_NO_BANNER=1"
+        } >> "$GITHUB_ENV"
+        {
+          echo "stamp=$stamp"
+          echo "toolcache=$toolcache"
+        } >> "$GITHUB_OUTPUT"

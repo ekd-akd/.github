@@ -1,0 +1,115 @@
+name: Decrypt sops values into the job environment
+description: >-
+  Decrypts a sops-encrypted dotenv file in the checkout with the age key of the box (root only) and writes the
+  named values to GITHUB_ENV, so that the next steps of the job see them in their environment. Replaces GitHub
+  secrets: the values live encrypted in the repository. Each value is masked (::add-mask::) before it is written
+  anywhere and is never printed. Nothing else of the file is read out. The values stay in the environment of every
+  later step of the job: give the step that needs them as little company as possible, and clear them afterwards
+  with a step that writes NAME= to GITHUB_ENV (if: always()). sops is downloaded per run, pinned by version and
+  SHA256 (checked before it is made executable). Needs python3 and a runner that runs the job as root.
+inputs:
+  datei:
+    description: Path of the sops-encrypted dotenv file, relative to the checkout (no .., not absolute, not a symlink).
+    required: false
+    default: secrets/stand.enc.env
+  namen:
+    description: Names of the values to take, separated by spaces. Each must exist in the file and be non-empty.
+    required: true
+  age-key-datei:
+    description: age key of the box, used to decrypt (readable by root only).
+    required: false
+    default: /etc/nuklaut/age.key
+runs:
+  using: composite
+  steps:
+    # Inputs reach the script through env, never through the script text.
+    - name: Decrypt, mask and export
+      shell: bash
+      env:
+        SOPS_VERSION: v3.13.3
+        SOPS_SHA256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
+        SOPS_ENV_DATEI: ${{ inputs.datei }}
+        SOPS_ENV_NAMEN: ${{ inputs.namen }}
+        SOPS_ENV_AGE_KEY: ${{ inputs.age-key-datei }}
+        SOPS_ENV_WORKSPACE: ${{ github.workspace }}
+        SOPS_ENV_TEMP: ${{ runner.temp }}
+      run: |
+        set -euo pipefail
+        python3 -I - <<'PYEOF'
+        import hashlib
+        import os
+        import re
+        import stat
+        import subprocess
+        import sys
+        import urllib.request
+        from pathlib import Path
+
+        env = os.environ
+        temp = Path(env["SOPS_ENV_TEMP"])
+        namen = env["SOPS_ENV_NAMEN"].split()
+        if not namen or not all(re.fullmatch(r"[A-Z][A-Z0-9_]*", n) for n in namen):
+            sys.exit("namen: Grossbuchstaben, Ziffern und _, durch Leerzeichen getrennt")
+        relativ = env["SOPS_ENV_DATEI"]
+        if not relativ or relativ.startswith("/") or ".." in Path(relativ).parts or "\x00" in relativ:
+            sys.exit("datei: relativer Pfad ohne '..' erforderlich")
+        datei = Path(env["SOPS_ENV_WORKSPACE"]) / relativ
+        try:
+            modus = datei.lstat().st_mode
+        except OSError:
+            sys.exit(f"{relativ}: nicht gefunden")
+        if not stat.S_ISREG(modus):
+            sys.exit(f"{relativ}: keine regulaere Datei (Symlink oder Verzeichnis)")
+        if not datei.resolve().is_relative_to(Path(env["SOPS_ENV_WORKSPACE"]).resolve()):
+            sys.exit(f"{relativ}: liegt ausserhalb des Checkouts (Symlink im Pfad)")
+        age_key = Path(env["SOPS_ENV_AGE_KEY"])
+        if not age_key.is_file():
+            sys.exit(f"{age_key}: age-Schluessel nicht gefunden (kein Box-Runner?)")
+
+        # Pinned download, hash checked before the file may be executed.
+        version = env["SOPS_VERSION"]
+        url = f"https://github.com/getsops/sops/releases/download/{version}/sops-{version}.linux.amd64"
+        with urllib.request.urlopen(url, timeout=120) as antwort:  # noqa: S310 - fixed https URL
+            daten = antwort.read(64 << 20)
+        gefunden = hashlib.sha256(daten).hexdigest()
+        if gefunden != env["SOPS_SHA256"]:
+            sys.exit(f"sops: SHA256 stimmt nicht ({gefunden})")
+        bin_dir = temp / "sops-bin"
+        bin_dir.mkdir(mode=0o700, exist_ok=True)
+        sops = bin_dir / "sops"
+        sops.write_bytes(daten)
+        sops.chmod(0o700)
+
+        klar = subprocess.run(  # noqa: S603 - fixed argv
+            [str(sops), "--decrypt", "--input-type", "dotenv", "--output-type", "dotenv", str(datei)],
+            env={"PATH": "/usr/bin:/bin", "SOPS_AGE_KEY_FILE": str(age_key), "HOME": str(temp)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if klar.returncode != 0:
+            # sops reports the reason (key, format) on stderr; it never contains values.
+            sys.exit(f"sops --decrypt: Exit {klar.returncode}: {klar.stderr.strip()[:300]}")
+        werte: dict[str, str] = {}
+        for zeile in klar.stdout.splitlines():
+            name, trenner, wert = zeile.partition("=")
+            if trenner and name in namen:
+                werte[name] = wert
+        fehlend = [n for n in namen if not werte.get(n)]
+        if fehlend:
+            sys.exit(f"in {relativ} fehlen oder sind leer: {' '.join(fehlend)}")
+
+        ausgabe = []
+        for name in namen:
+            roh = werte[name]
+            wert = roh[1:-1] if len(roh) >= 2 and roh[0] == roh[-1] and roh[0] in "\"'" else roh
+            if "\r" in wert or "\n" in wert:
+                sys.exit(f"{name}: Zeilenumbruch im Wert, nicht unterstuetzt")
+            # Mask first, then pass on; the quoted and the unquoted form both.
+            for v in {roh, wert}:
+                print(f"::add-mask::{v}", flush=True)
+            ausgabe.append(f"{name}={wert}\n")
+        with open(env["GITHUB_ENV"], "a", encoding="utf-8") as ziel:
+            ziel.writelines(ausgabe)
+        print(f"{len(namen)} Wert(e) entschluesselt, maskiert, in die Job-Umgebung gelegt: {' '.join(namen)}")
+        PYEOF
