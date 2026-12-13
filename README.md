@@ -26,6 +26,10 @@ Apps call these with `uses:` — they don't duplicate the logic.
 
 `actions/calver/` is a pure composite action that computes a `YYYY.MM.N` CalVer from git tags.
 
+`actions/agent-sandbox/` runs a coding agent (`claude -p` or `opencode run`, binary pinned by version and SHA256) as the
+unprivileged user `nobody` on a copy of the checkout and returns the changes as a patch. The agent gets only its model
+credential, never a GitHub token. For self-hosted Linux runners; unit tests: `uv run --project actions/agent-sandbox pytest actions/agent-sandbox/tests`.
+
 ## Runner model
 
 The `nuk-*` and `migration-shadow-check` workflows run on the controller's **persistent

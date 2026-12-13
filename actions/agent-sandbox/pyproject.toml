@@ -1,0 +1,49 @@
+[project]
+name = "agent-sandbox"
+version = "0.1.0"
+description = "Runs a coding agent as an unprivileged process on a copy of a checkout and returns the diff."
+requires-python = ">=3.13"
+dependencies = ["pydantic>=2.9"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8", "ty>=0.0.1"]
+
+[tool.uv]
+# A script directory for a composite action, not an installable package.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+src = ["."]
+
+[tool.ruff.lint]
+preview = true
+select = [
+    "E", "W", "F", "I", "TID", "TC", "BLE", "TRY", "EM", "RSE", "N", "UP", "B", "A", "C4",
+    "SIM", "RUF", "PL", "PIE", "PERF", "FURB", "RET", "DTZ", "FIX", "ERA", "T10", "PTH",
+    "LOG", "G", "PT", "D", "S", "FLY", "ARG",
+]
+ignore = [
+    "noqa-comments",  # preview style rule; a noqa with a reason is what we want
+    "import-outside-top-level",  # lazy imports are fine
+    "incorrect-blank-line-before-class-docstring", "multiline-docstring-summary-on-first-line",  # pydocstyle: pick one of each conflicting pair
+    "missing-copyright-notice",
+    "line-too-long",  # formatter owns line length
+    "raise-exception-with-message",  # messages are short and specific
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S", "D", "magic-value-comparison", "ARG", "PT", "ERA", "SIM", "TRY", "RET", "too-many-parameters", "unused-self", "compare-to-empty-string"]
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel"]
+
+[tool.ruff.lint.pylint]
+max-args = 7
+max-positional-args = 6
+max-locals = 20

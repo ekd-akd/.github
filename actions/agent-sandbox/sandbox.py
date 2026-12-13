@@ -1,0 +1,616 @@
+"""Run a coding agent as the unprivileged user `nobody` on a copy of a checkout and hand back the diff.
+
+Threat model: the job runs as root on a shared runner. The agent must see neither the GitHub token nor any
+other credential than its own model credential, must not reach the host (Docker socket, keys) and must not be
+able to make root execute anything of its choosing afterwards. Hence:
+
+* the agent binary is pinned (URL and SHA256) and verified before anything is written as executable;
+* the agent runs under `setpriv` (uid/gid 65534, no supplementary groups, no_new_privs) with an environment built
+  from a whitelist, never from the parent environment;
+* root never runs git against a directory the agent could write: the patch is computed with a separate,
+  root-owned copy of `.git` (config, hooks and drivers of the agent's copy are irrelevant);
+* the agent's own configuration (`.claude/`, `.opencode/`, `opencode.json*`, `.mcp.json`) is neither copied in nor
+  taken into the patch.
+"""
+
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess  # noqa: S404 - only fixed argv lists, never a shell
+import sys
+import tarfile
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+NOBODY = 65534
+SETPRIV_PRAEFIX = ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "--")
+SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+OLLAMA_BASE_URL = "https://ollama.com/v1"
+MAX_DOWNLOAD_BYTES = 1 << 30
+ZEITLIMIT_EXIT_CODE = 124
+
+# Agent configuration that a checkout could use to steer the session. Top level only, like the agents read it.
+AUSGESCHLOSSEN = (".claude", ".opencode", "opencode.json", "opencode.jsonc", ".mcp.json")
+
+# Pins verified by hashing the downloaded files (13.12.2026). Claude: raw binary, checksum from the
+# installer manifest of that version. opencode: GitHub release asset (glibc, linux x64).
+CLAUDE_VERSION = "2.1.345"
+CLAUDE_SHA256 = "ae700e8ead0ca546017716bb07d708b13647de63e0cb9218eed14f3ec59139d6"
+CLAUDE_URL = "https://downloads.claude.ai/claude-code-releases/{version}/linux-x64/claude"
+OPENCODE_VERSION = "2.5.1"
+OPENCODE_SHA256 = "44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
+OPENCODE_URL = "https://github.com/anomalyco/opencode/releases/download/v{version}/opencode-linux-x64.tar.gz"
+
+AgentName = Literal["claude", "opencode"]
+GateStatus = Literal["passed", "failed"]
+
+# Each agent gets exactly one credential. ANTHROPIC_API_KEY is not on the list: with it the CLI would bill
+# pay-as-you-go instead of the subscription.
+CREDENTIAL_FUER: dict[AgentName, str] = {"claude": "CLAUDE_CODE_OAUTH_TOKEN", "opencode": "OLLAMA_API_KEY"}
+
+Laeufer = Callable[[list[str], Path, dict[str, str], int | None], int]
+
+
+class SandboxFehler(Exception):  # ruff: ignore[exception-class-without-error-suffix] - domain name, not a generic error suffix
+    """A precondition of the sandbox is violated; nothing has been run with the agent's rights."""
+
+
+class AgentPin(BaseModel):
+    """Where the agent binary comes from and what it must hash to."""
+
+    model_config = ConfigDict(frozen=True)
+
+    url: str
+    sha256: str
+    archiv_datei: str | None = None
+
+
+class Eingabe(BaseModel):
+    """Everything one run needs; mirrors the inputs of action.yml."""
+
+    model_config = ConfigDict(frozen=True)
+
+    agent: AgentName
+    prompt_datei: Path
+    modell: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,100}$")
+    credential_name: str
+    gate_befehl: str = Field(min_length=1)
+    workspace: Path
+    arbeitsverzeichnis: Path
+    agent_version: str | None = None
+    agent_sha256: str | None = None
+    agent_url: str | None = None
+    standards_pfad: Path | None = None
+    max_turns: int = Field(default=60, ge=1, le=500)
+    zeitlimit_s: int | None = Field(default=None, ge=1)
+
+
+class Ergebnis(BaseModel):
+    """Outcome of one run. `patch` is None when the agent failed."""
+
+    patch: Path | None
+    gate: GateStatus
+    exit_code: int
+
+
+class Regel(BaseModel):
+    """One opencode permission rule; the last matching rule wins."""
+
+    action: str
+    resource: str
+    effect: Literal["allow", "deny"]
+
+
+# --- download ---------------------------------------------------------------
+
+
+def _lade_bytes(url: str) -> bytes:
+    """Fetch a URL into memory. `file:` exists as a test seam; the checksum still has to match."""
+    teile = urllib.parse.urlparse(url)
+    if teile.scheme == "file":
+        return Path(urllib.request.url2pathname(teile.path)).read_bytes()
+    if teile.scheme != "https":
+        msg = f"Schema {teile.scheme!r} nicht erlaubt (nur https)"
+        raise SandboxFehler(msg)
+    with urllib.request.urlopen(url, timeout=120) as antwort:  # ruff: ignore[suspicious-url-open-usage] - scheme checked above
+        daten = antwort.read(MAX_DOWNLOAD_BYTES + 1)
+    if len(daten) > MAX_DOWNLOAD_BYTES:
+        msg = "Download zu gross"
+        raise SandboxFehler(msg)
+    return daten
+
+
+def _archivmitglied(daten: bytes, name: str) -> bytes:
+    if "/" in name or name in {"", ".", ".."}:
+        msg = f"Archivmitglied {name!r} ungueltig"
+        raise SandboxFehler(msg)
+    with tarfile.open(fileobj=io.BytesIO(daten), mode="r:*") as tar:
+        try:
+            info = tar.getmember(name)
+        except KeyError:
+            msg = f"Archivmitglied {name!r} fehlt im Archiv"
+            raise SandboxFehler(msg) from None
+        datei = tar.extractfile(info) if info.isfile() else None
+        if datei is None:
+            msg = f"Archivmitglied {name!r} ist keine Datei"
+            raise SandboxFehler(msg)
+        return datei.read()
+
+
+def lade_agent(url: str, sha256: str, ziel: Path, archiv_datei: str | None = None) -> Path:
+    """Download the agent, verify SHA256 over the downloaded bytes, and only then write it as `ziel` (0755).
+
+    A mismatch raises before anything is written or extracted, so nothing executable exists afterwards.
+    """
+    if not re.fullmatch(r"[0-9a-f]{64}", sha256.lower()):
+        msg = "SHA256 ist keine gueltige Pruefsumme (64 Hex-Zeichen)"
+        raise SandboxFehler(msg)
+    daten = _lade_bytes(url)
+    ist = hashlib.sha256(daten).hexdigest()
+    if ist != sha256.lower():
+        msg = f"SHA256 stimmt nicht (erwartet {sha256.lower()}, erhalten {ist}); nichts wurde geschrieben"
+        raise SandboxFehler(msg)
+    inhalt = _archivmitglied(daten, archiv_datei) if archiv_datei else daten
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    teil = ziel.with_name(ziel.name + ".part")
+    teil.write_bytes(inhalt)
+    teil.chmod(0o755)
+    teil.replace(ziel)
+    return ziel
+
+
+def loese_pin(agent: AgentName, version: str | None, sha256: str | None, url: str | None) -> AgentPin:
+    """Pick the pinned download, or the caller's override. An override must carry its own checksum."""
+    archiv = "opencode" if agent == "opencode" else None
+    standard_version, standard_sha, vorlage = (
+        (CLAUDE_VERSION, CLAUDE_SHA256, CLAUDE_URL)
+        if agent == "claude"
+        else (OPENCODE_VERSION, OPENCODE_SHA256, OPENCODE_URL)
+    )
+    if not (version or sha256 or url):
+        return AgentPin(url=vorlage.format(version=standard_version), sha256=standard_sha, archiv_datei=archiv)
+    if not sha256:
+        msg = "agent-sha256 fehlt: eine abweichende Version oder URL braucht ihre eigene SHA256-Pruefsumme"
+        raise SandboxFehler(msg)
+    if not url and not version:
+        msg = "agent-sha256 allein reicht nicht: agent-version oder agent-url angeben"
+        raise SandboxFehler(msg)
+    ziel_url = url or vorlage.format(version=version)
+    return AgentPin(url=ziel_url, sha256=sha256, archiv_datei=None if url else archiv)
+
+
+# --- environment ------------------------------------------------------------
+
+
+def lies_credential(agent: AgentName, name: str, quelle: Mapping[str, str]) -> str:
+    """Read the one credential this agent may get. Any other name is refused, whatever it is called."""
+    if name != CREDENTIAL_FUER[agent]:
+        msg = f"Credential {name!r} ist fuer {agent} nicht erlaubt (nur {CREDENTIAL_FUER[agent]})"
+        raise SandboxFehler(msg)
+    wert = quelle.get(name, "")
+    if not wert or "\n" in wert or "\r" in wert:
+        msg = f"Credential {name} fehlt, ist leer oder mehrzeilig"
+        raise SandboxFehler(msg)
+    return wert
+
+
+def _grund_env(home: Path, bin_dir: Path) -> dict[str, str]:
+    return {
+        "PATH": f"{bin_dir}:{SYSTEM_PATH}",
+        "HOME": str(home),
+        "TMPDIR": str(home / "tmp"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+    }
+
+
+def baue_agent_env(
+    agent: AgentName, credential_name: str, credential: str, home: Path, bin_dir: Path, standards: Path | None
+) -> dict[str, str]:
+    """Environment of the agent process: paths, its own credential and fixed switches. Nothing inherited."""
+    env = _grund_env(home, bin_dir)
+    if agent == "claude":
+        env["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
+        env["DISABLE_AUTOUPDATER"] = "1"
+    else:
+        env["OPENCODE_CONFIG_CONTENT"] = opencode_konfiguration(standards)
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
+    env[credential_name] = credential
+    return env
+
+
+def baue_gate_env(home: Path, werkzeug_dir: Path) -> dict[str, str]:
+    """Environment of the gate: no credential at all, every cache below the sandbox home."""
+    env = _grund_env(home, werkzeug_dir)
+    env.update(
+        {
+            "UV_CACHE_DIR": str(home / ".cache" / "uv"),
+            "UV_PROJECT_ENVIRONMENT": str(home / "venv"),
+            "UV_PYTHON_DOWNLOADS": "never",
+            "PIP_CACHE_DIR": str(home / ".cache" / "pip"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHONPYCACHEPREFIX": str(home / ".cache" / "pycache"),
+            "CI": "true",
+        }
+    )
+    return env
+
+
+# --- agent command lines ----------------------------------------------------
+
+
+def claude_befehl(binary: Path, modell: str, prompt: str, max_turns: int, standards: Path | None) -> list[str]:
+    """`claude -p` with a fixed five-tool set (no Bash) and path-bound rules; never `auto` mode.
+
+    `--tools` is what removes Bash; `--allowedTools` alone would not. `--setting-sources ""` plus the missing
+    `.claude/` in the copy keep the checkout's settings out; `--bare` is not an option because it never reads
+    the OAuth token. `Edit` rules cover Write as well (the CLI rejects a separate Write deny rule).
+    """
+    erlaubt = ["Read(./**)", "Glob(./**)", "Grep(./**)", "Edit(./**)", "Write(./**)"]
+    zusatz: list[str] = []
+    if standards is not None:
+        # `//` marks an absolute path in permission rules.
+        erlaubt += [f"Read(/{standards}/**)", f"Glob(/{standards}/**)", f"Grep(/{standards}/**)"]
+        zusatz = ["--add-dir", str(standards)]
+    return [
+        str(binary),
+        "-p",
+        "--model",
+        modell,
+        "--tools",
+        "Read,Glob,Grep,Edit,Write",
+        "--permission-mode",
+        "dontAsk",
+        "--allowedTools",
+        ",".join(erlaubt),
+        "--disallowedTools",
+        "Edit(./.git/**)",
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--no-session-persistence",
+        "--max-turns",
+        str(max_turns),
+        *zusatz,
+        "--",
+        prompt,
+    ]
+
+
+def opencode_konfiguration(standards: Path | None) -> str:
+    """Opencode config as JSON: Ollama Cloud, everything denied except read/glob/grep/edit in the project.
+
+    The last matching rule wins. No rule may be `ask`: a headless run would wait for an answer forever.
+    The API key is referenced by name and travels in the environment.
+    """
+    regeln = [
+        Regel(action="*", resource="*", effect="deny"),
+        *(Regel(action=a, resource="*", effect="allow") for a in ("read", "glob", "grep", "edit")),
+        Regel(action="external_directory", resource="*", effect="deny"),
+        Regel(action="edit", resource=".git/*", effect="deny"),
+    ]
+    if standards is not None:
+        regeln += [
+            Regel(action="external_directory", resource=f"{standards}/*", effect="allow"),
+            Regel(action="read", resource=f"{standards}/*", effect="allow"),
+            Regel(action="edit", resource=f"{standards}/*", effect="deny"),
+        ]
+    konfig = {
+        "$schema": "https://opencode.ai/config.json",
+        "providers": {"ollama": {"settings": {"baseURL": OLLAMA_BASE_URL, "apiKey": "{env:OLLAMA_API_KEY}"}}},
+        "permissions": [r.model_dump() for r in regeln],
+    }
+    return json.dumps(konfig, separators=(",", ":"))
+
+
+def opencode_befehl(binary: Path, modell: str, prompt: str) -> list[str]:
+    """`opencode run` on a private server: the background service would outlive the step with the key in it."""
+    return [str(binary), "run", "--standalone", "--model", f"ollama/{modell}", "--", prompt]
+
+
+# --- process ----------------------------------------------------------------
+
+
+def _fuehre_aus(argv: list[str], cwd: Path, env: dict[str, str], zeitlimit: int | None) -> int:
+    prozess = subprocess.Popen(  # ruff: ignore[subprocess-without-shell-equals-true] - argv is built here, no shell
+        argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True
+    )
+    try:
+        return prozess.wait(timeout=zeitlimit)
+    except subprocess.TimeoutExpired:
+        os.killpg(prozess.pid, signal.SIGKILL)
+        prozess.wait()
+        return ZEITLIMIT_EXIT_CODE
+
+
+def baue_nobody_befehl(befehl: Sequence[str]) -> list[str]:
+    """Prefix a command with the privilege drop."""
+    if not befehl:
+        msg = "Befehl ist leer"
+        raise SandboxFehler(msg)
+    return [*SETPRIV_PRAEFIX, *befehl]
+
+
+def starte_als_nobody(
+    befehl: list[str],
+    cwd: Path,
+    env: dict[str, str],
+    zeitlimit: int | None = None,
+    laeufer: Laeufer = _fuehre_aus,
+) -> int:
+    """Run `befehl` as uid/gid 65534 without groups or new privileges, with exactly `env`. Returns the exit code."""
+    return laeufer(baue_nobody_befehl(befehl), cwd, env, zeitlimit)
+
+
+# --- git (root side) --------------------------------------------------------
+
+# Command-line `-c` beats the repository config; together with the separate trusted git dir this keeps
+# everything the agent might have written into its own `.git/config` from running as root.
+_GIT_SICHER = (
+    "core.hooksPath=/dev/null",
+    "core.fsmonitor=false",
+    "core.pager=cat",
+    "safe.directory=*",
+    "core.attributesFile=/dev/null",
+)
+
+
+def _git(args: Sequence[str], gitdir: Path, worktree: Path | None = None, index: Path | None = None) -> bytes:
+    git = shutil.which("git")
+    if git is None:
+        msg = "git fehlt"
+        raise SandboxFehler(msg)
+    argv = [git, f"--git-dir={gitdir}"]
+    if worktree is not None:
+        argv.append(f"--work-tree={worktree}")
+    for einstellung in _GIT_SICHER:
+        argv += ["-c", einstellung]
+    argv += list(args)
+    env = {
+        "PATH": f"{Path(git).parent}:{SYSTEM_PATH}",
+        "HOME": str(gitdir),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "LC_ALL": "C",
+    }
+    if index is not None:
+        env["GIT_INDEX_FILE"] = str(index)
+    lauf = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - argv is built here, no shell
+        argv, cwd=worktree or gitdir, env=env, capture_output=True, check=False
+    )
+    if lauf.returncode != 0:
+        msg = f"git {args[0]} fehlgeschlagen: {lauf.stderr.decode('utf-8', 'replace').strip()[:300]}"
+        raise SandboxFehler(msg)
+    return lauf.stdout
+
+
+def vertrauter_gitdir(kopie: Path) -> Path:
+    """Root-owned `.git` next to the copy; the patch is computed against this one, never the agent's."""
+    return kopie.parent / "gitdir"
+
+
+def _bereinige_gitdir(gitdir: Path) -> None:
+    """Drop remotes and every stored credential-ish setting (extra headers, URL rewrites, helpers)."""
+    for remote in _git(["remote"], gitdir).decode().split():
+        _git(["remote", "remove", remote], gitdir)
+    schluessel = _git(["config", "--local", "--name-only", "--list"], gitdir).decode().split()
+    for name in dict.fromkeys(schluessel):
+        if re.search(r"extraheader|insteadof|credential", name, re.IGNORECASE):
+            _git(["config", "--local", "--unset-all", name], gitdir)
+
+
+def _setze_besitzer(wurzel: Path, uid: int) -> None:
+    os.lchown(wurzel, uid, uid)
+    for verzeichnis, namen, dateien in os.walk(wurzel):
+        for name in (*namen, *dateien):
+            os.lchown(Path(verzeichnis) / name, uid, uid)
+
+
+def kopiere(quelle: Path, ziel: Path, uid: int | None = None) -> None:
+    """Copy a checkout (without agent configuration, without remote) to `ziel`; keep a trusted `.git` aside.
+
+    With `uid` (root only) the working tree belongs to that user; the copy's `.git` stays root-owned.
+    """
+    if not (quelle / ".git").is_dir():
+        msg = f"{quelle} hat kein .git-Verzeichnis"
+        raise SandboxFehler(msg)
+    if ziel.exists():
+        msg = f"Ziel {ziel} existiert bereits"
+        raise SandboxFehler(msg)
+    gitdir = vertrauter_gitdir(ziel)
+    if gitdir.exists():
+        msg = f"{gitdir} existiert bereits"
+        raise SandboxFehler(msg)
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+
+    shutil.copytree(quelle / ".git", gitdir, symlinks=True)
+    _bereinige_gitdir(gitdir)
+
+    def ignoriere(verzeichnis: str, namen: list[str]) -> list[str]:
+        if Path(verzeichnis) == quelle:
+            return [n for n in namen if n == ".git" or n in AUSGESCHLOSSEN]
+        return []
+
+    shutil.copytree(quelle, ziel, symlinks=True, ignore=ignoriere)
+    shutil.copytree(gitdir, ziel / ".git", symlinks=True)
+    if uid is not None:
+        _setze_besitzer(ziel, uid)
+        os.lchown(ziel / ".git", 0, 0)
+        for verzeichnis, namen, dateien in os.walk(ziel / ".git"):
+            for name in (*namen, *dateien):
+                os.lchown(Path(verzeichnis) / name, 0, 0)
+
+
+def hole_patch(kopie: Path, ausgabe: Path | None = None) -> Path:
+    """Write the agent's changes (new, modified, deleted, binary) as one patch and return its path.
+
+    Staging happens in a throw-away index against the trusted git dir, so an untracked file is included and
+    nothing the agent put into `.git/` has any effect. Agent configuration paths are left out on purpose.
+    """
+    gitdir = vertrauter_gitdir(kopie)
+    if not gitdir.is_dir():
+        msg = f"vertrauter Git-Ordner {gitdir} fehlt"
+        raise SandboxFehler(msg)
+    ausgabe = ausgabe or kopie.parent / "out" / "patch.diff"
+    ausgabe.parent.mkdir(parents=True, exist_ok=True)
+    index = ausgabe.parent / "index.tmp"
+    index.unlink(missing_ok=True)
+    try:
+        _git(["read-tree", "HEAD"], gitdir, kopie, index)
+        _git(["add", "-A", "--", ".", *[f":(exclude){n}" for n in AUSGESCHLOSSEN]], gitdir, kopie, index)
+        diff = _git(
+            ["diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD"],
+            gitdir,
+            kopie,
+            index,
+        )
+    finally:
+        index.unlink(missing_ok=True)
+    ausgabe.write_bytes(diff)
+    return ausgabe
+
+
+# --- run --------------------------------------------------------------------
+
+
+def _lege_home_an(home: Path, uid: int | None) -> None:
+    for unter in ("tmp", ".config", ".cache", ".local/share", ".local/state", ".claude"):
+        (home / unter).mkdir(parents=True, exist_ok=True)
+    home.chmod(0o700)
+    if uid is not None:
+        _setze_besitzer(home, uid)
+
+
+def _lege_standards_daneben(quelle: Path, ziel: Path) -> None:
+    """Read-only, root-owned copy of the standards next to the checkout copy."""
+    shutil.copytree(quelle, ziel, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+    for verzeichnis, namen, dateien in os.walk(ziel):
+        for name in namen:
+            (Path(verzeichnis) / name).chmod(0o755)
+        for name in dateien:
+            pfad = Path(verzeichnis) / name
+            if not pfad.is_symlink():
+                pfad.chmod(0o644)
+    ziel.chmod(0o755)
+
+
+def _agent_befehl(eingabe: Eingabe, binary: Path, prompt: str, standards: Path | None) -> list[str]:
+    if eingabe.agent == "claude":
+        return claude_befehl(binary, eingabe.modell, prompt, eingabe.max_turns, standards)
+    return opencode_befehl(binary, eingabe.modell, prompt)
+
+
+def fuehre_lauf(eingabe: Eingabe, quelle_env: Mapping[str, str]) -> Ergebnis:
+    """Copy, run the agent as nobody, take the patch as root, then run the gate as nobody."""
+    credential = lies_credential(eingabe.agent, eingabe.credential_name, quelle_env)
+    pin = loese_pin(eingabe.agent, eingabe.agent_version, eingabe.agent_sha256, eingabe.agent_url)
+    prompt = eingabe.prompt_datei.read_text(encoding="utf-8")
+    if not prompt.strip():
+        msg = "Prompt-Datei ist leer"
+        raise SandboxFehler(msg)
+
+    uid = NOBODY if os.geteuid() == 0 else None
+    basis = eingabe.arbeitsverzeichnis
+    if basis.exists():
+        msg = f"Arbeitsverzeichnis {basis} existiert bereits"
+        raise SandboxFehler(msg)
+    bin_dir, home, repo = basis / "bin", basis / "home", basis / "repo"
+    basis.mkdir(parents=True, mode=0o755)
+    basis.chmod(0o755)
+
+    # Verified binary first: on a checksum mismatch nothing has been copied and nothing has run.
+    binary = lade_agent(pin.url, pin.sha256, bin_dir / eingabe.agent, pin.archiv_datei)
+    print(f"agent: {eingabe.agent}, {pin.url} (SHA256 {pin.sha256[:12]}... geprueft)")
+    kopiere(eingabe.workspace, repo, uid)
+    _lege_home_an(home, uid)
+    standards: Path | None = None
+    if eingabe.standards_pfad is not None:
+        standards = basis / "standards"
+        _lege_standards_daneben(eingabe.standards_pfad, standards)
+
+    befehl = _agent_befehl(eingabe, binary, prompt, standards)
+    env = baue_agent_env(eingabe.agent, eingabe.credential_name, credential, home, bin_dir, standards)
+    exit_code = starte_als_nobody(befehl, repo, env, zeitlimit=eingabe.zeitlimit_s)
+    if exit_code != 0:
+        return Ergebnis(patch=None, gate="failed", exit_code=exit_code)
+
+    patch = hole_patch(repo, basis / "out" / "patch.diff")
+    uv = shutil.which("uv")
+    gate_env = baue_gate_env(home, Path(uv).parent if uv else bin_dir)
+    gate_code = starte_als_nobody(["bash", "-c", eingabe.gate_befehl], repo, gate_env, zeitlimit=eingabe.zeitlimit_s)
+    return Ergebnis(patch=patch, gate="passed" if gate_code == 0 else "failed", exit_code=0)
+
+
+# --- action entry point -----------------------------------------------------
+
+
+def _optional(env: Mapping[str, str], name: str) -> str | None:
+    wert = env.get(name, "").strip()
+    return wert or None
+
+
+def eingabe_aus_env(env: Mapping[str, str]) -> Eingabe:
+    """Build the input from the SANDBOX_* variables the composite action sets."""
+    standards = _optional(env, "SANDBOX_STANDARDS")
+    zeitlimit = _optional(env, "SANDBOX_TIMEOUT_SECONDS")
+    return Eingabe.model_validate(
+        {
+            "agent": env.get("SANDBOX_AGENT", ""),
+            "agent_version": _optional(env, "SANDBOX_AGENT_VERSION"),
+            "agent_sha256": _optional(env, "SANDBOX_AGENT_SHA256"),
+            "agent_url": _optional(env, "SANDBOX_AGENT_URL"),
+            "prompt_datei": env.get("SANDBOX_PROMPT_FILE", ""),
+            "modell": env.get("SANDBOX_MODEL", ""),
+            "credential_name": env.get("SANDBOX_CREDENTIAL_NAME", ""),
+            "gate_befehl": env.get("SANDBOX_GATE_COMMAND", ""),
+            "workspace": env.get("SANDBOX_WORKSPACE") or env.get("GITHUB_WORKSPACE", ""),
+            "arbeitsverzeichnis": env.get("SANDBOX_WORK_DIR") or f"{env.get('RUNNER_TEMP', '')}/agent-sandbox",
+            "standards_pfad": standards,
+            "max_turns": _optional(env, "SANDBOX_MAX_TURNS") or 60,
+            "zeitlimit_s": zeitlimit,
+        }
+    )
+
+
+def _schreibe_outputs(ziel: Path | None, ergebnis: Ergebnis) -> None:
+    if ziel is None:
+        return
+    with ziel.open("a", encoding="utf-8") as datei:
+        datei.write(f"patch={ergebnis.patch or ''}\ngate={ergebnis.gate}\nexit-code={ergebnis.exit_code}\n")
+
+
+def main(env: Mapping[str, str] | None = None) -> int:
+    """Entry point of the composite action. Fails the step when the agent fails; a red gate is only reported."""
+    env = os.environ if env is None else env
+    ausgabe = Path(env["GITHUB_OUTPUT"]) if env.get("GITHUB_OUTPUT") else None
+    try:
+        ergebnis = fuehre_lauf(eingabe_aus_env(env), env)
+    except (SandboxFehler, ValueError) as fehler:
+        print(f"::error::agent-sandbox: {fehler}")
+        _schreibe_outputs(ausgabe, Ergebnis(patch=None, gate="failed", exit_code=2))
+        return 2
+    _schreibe_outputs(ausgabe, ergebnis)
+    print(f"agent-sandbox: exit-code={ergebnis.exit_code} gate={ergebnis.gate} patch={ergebnis.patch or '-'}")
+    if ergebnis.exit_code != 0:
+        print(f"::error::agent-sandbox: der Agent endete mit Exit-Code {ergebnis.exit_code}")
+        return ergebnis.exit_code
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
