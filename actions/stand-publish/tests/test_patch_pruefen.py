@@ -351,6 +351,7 @@ def test_zeilentrenner_in_inhalten_zerlegen_den_patch_nicht(repo: Repo) -> None:
         ".git/hooks/pre-commit",
         ".githooks/pre-commit",
         ".husky/pre-push",
+        ".claude/settings.json",
         ".pre-commit-config.yaml",
         "CODEOWNERS",
         "docs/CODEOWNERS",
@@ -429,3 +430,42 @@ def test_ungueltiger_utf8_pfad_ist_verstoss() -> None:
 def test_crlf_im_dateikopf_ist_verstoss() -> None:
     patch = _neue_datei("x.txt").replace("new file mode 100644\n", "new file mode 100644\r\n")
     assert {g for _, g in _gruende(patch)} == {"pfad_ungueltig"}
+
+
+def test_reine_umbenennung_eines_plans_nach_specs_ist_verstoss(repo: Repo) -> None:
+    neu = "docs/superpowers/specs/2026-01-01-aus-plan.md"
+    repo.git("mv", PLAN, neu)
+    patch = repo.diff(PLAN, neu)
+    assert "similarity index 100%" in patch
+    assert "@@" not in patch
+    assert (neu, "kopf_geaendert") in _gruende(patch)
+
+
+def test_reine_umbenennung_aus_plans_heraus_ist_verstoss(repo: Repo) -> None:
+    repo.git("mv", PLAN, "docs/versteckt.md")
+    patch = repo.diff(PLAN, "docs/versteckt.md")
+    assert ("docs/versteckt.md", "kopf_geaendert") in _gruende(patch)
+
+
+def test_reine_umbenennung_innerhalb_der_plaene_ist_verstoss(repo: Repo) -> None:
+    neu = PLAN.replace("beispiel", "umbenannt")
+    repo.git("mv", PLAN, neu)
+    assert (neu, "kopf_geaendert") in _gruende(repo.diff(PLAN, neu))
+
+
+def test_umbenennung_eines_dokumentfremden_pfads_nach_plans_ist_verstoss(repo: Repo) -> None:
+    neu = "docs/superpowers/plans/aus-readme.md"
+    repo.git("mv", "docs/ohne-kopf.md", neu)
+    assert (neu, "kopf_geaendert") in _gruende(repo.diff("docs/ohne-kopf.md", neu))
+
+
+def test_kopie_eines_plans_ist_verstoss() -> None:
+    kopie = "docs/superpowers/specs/kopie.md"
+    patch = f"diff --git a/{PLAN} b/{kopie}\nsimilarity index 100%\ncopy from {PLAN}\ncopy to {kopie}\n"
+    assert _gruende(patch) == {(kopie, "kopf_geaendert")}
+
+
+def test_umbenennung_ausserhalb_der_dokumente_bleibt_erlaubt(repo: Repo) -> None:
+    repo.git("mv", "src/app.py", "src/main.py")
+    patch = repo.diff("src/app.py", "src/main.py")
+    assert pruefe(patch, len(patch)) == []

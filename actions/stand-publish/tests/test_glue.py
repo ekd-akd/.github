@@ -142,12 +142,17 @@ def umgebung(tmp_path: Path) -> Umgebung:
 
 
 def _lauf(
-    u: Umgebung, patch: Path, schritte: tuple[str, ...] = ("eingaben", "belegt", "anwenden", "pr")
+    u: Umgebung,
+    patch: Path,
+    schritte: tuple[str, ...] = ("eingaben", "belegt", "anwenden", "pr"),
+    *,
+    art: str = "plan",
+    dokument: str = SPEC,
 ) -> dict[str, int]:
     eingaben = {
         "patch": str(patch),
-        "art": "plan",
-        "dokument": SPEC,
+        "art": art,
+        "dokument": dokument,
         "base": "main",
         "sops-datei": "secrets/stand.enc.env",
     }
@@ -204,11 +209,12 @@ def test_gluecke_verbotener_patch_wird_vor_allem_anderen_abgelehnt(umgebung: Umg
 
 
 def test_gluecke_nicht_anwendbarer_patch_laesst_keinen_branch_auf_dem_remote(umgebung: Umgebung) -> None:
-    patch = umgebung.patch("notiz.txt", "a\n")
-    # Der Patch legt notiz.txt neu an; existiert sie schon, scheitert `git apply --check`.
-    (umgebung.arbeit / "notiz.txt").write_text("da\n", encoding="utf-8")
-    _git(umgebung.arbeit, "add", "--", "notiz.txt")
-    _git(umgebung.arbeit, "commit", "-q", "-m", "notiz")
+    patch = umgebung.patch(PLAN_NEU, "a\n")
+    # Der Patch legt den Plan neu an; existiert er schon, scheitert `git apply --check`.
+    (umgebung.arbeit / "docs/superpowers/plans").mkdir(parents=True, exist_ok=True)
+    (umgebung.arbeit / PLAN_NEU).write_text("da\n", encoding="utf-8")
+    _git(umgebung.arbeit, "add", "--", PLAN_NEU)
+    _git(umgebung.arbeit, "commit", "-q", "-m", "plan")
     codes = _lauf(umgebung, patch)
     assert codes["anwenden"] != 0
     assert "already exists" in umgebung.letzte_ausgabe
@@ -218,7 +224,7 @@ def test_gluecke_nicht_anwendbarer_patch_laesst_keinen_branch_auf_dem_remote(umg
 
 def test_gluecke_fehlgeschlagener_pr_entfernt_den_gepushten_branch(umgebung: Umgebung) -> None:
     (umgebung.gh_dir / "pr_fehler").write_text("", encoding="utf-8")
-    patch = umgebung.patch("notiz.txt", "a\n")
+    patch = umgebung.patch(PLAN_NEU, "a\n")
     codes = _lauf(umgebung, patch)
     assert codes["eingaben"] == codes["belegt"] == codes["anwenden"] == 0
     assert codes["pr"] != 0
@@ -227,9 +233,34 @@ def test_gluecke_fehlgeschlagener_pr_entfernt_den_gepushten_branch(umgebung: Umg
 
 
 def test_gluecke_veraenderter_checkout_wird_abgelehnt(umgebung: Umgebung) -> None:
-    patch = umgebung.patch("notiz.txt", "a\n")
+    patch = umgebung.patch(PLAN_NEU, "a\n")
     (umgebung.arbeit / SPEC).write_text("veraendert\n", encoding="utf-8")
     codes = _lauf(umgebung, patch)
     assert codes["anwenden"] != 0
     assert "Aenderungen an verfolgten Dateien" in umgebung.letzte_ausgabe
+    assert umgebung.remote_branches() == ["main"]
+
+
+BAU_PLAN = "docs/superpowers/plans/2026-01-01-beispiel.md"
+
+
+def test_gluecke_bau_lauf_mit_code_wird_zum_bau_pr(umgebung: Umgebung) -> None:
+    patch = umgebung.patch("src/neu.py", "x = 1\n")
+    codes = _lauf(umgebung, patch, art="bau", dokument=BAU_PLAN)
+    assert codes == {"eingaben": 0, "belegt": 0, "anwenden": 0, "pr": 0}, umgebung.letzte_ausgabe
+    assert "stand/bau-2026-01-01-beispiel" in umgebung.remote_branches()
+
+
+def test_gluecke_bau_lauf_mit_neuem_freigegebenen_plan_wird_abgelehnt(umgebung: Umgebung) -> None:
+    patch = umgebung.patch(PLAN_NEU, "---\nstatus: freigegeben\n---\n")
+    codes = _lauf(umgebung, patch, ("eingaben", "pruefen"), art="bau", dokument=BAU_PLAN)
+    assert codes["pruefen"] == 1
+    assert PLAN_NEU in (umgebung.temp / "summary").read_text(encoding="utf-8")
+    assert umgebung.remote_branches() == ["main"]
+
+
+def test_gluecke_plan_lauf_mit_zusaetzlicher_datei_wird_abgelehnt(umgebung: Umgebung) -> None:
+    patch = umgebung.patch("src/neu.py", "x = 1\n")
+    codes = _lauf(umgebung, patch, ("eingaben", "pruefen"))
+    assert codes["pruefen"] == 1
     assert umgebung.remote_branches() == ["main"]

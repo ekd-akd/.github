@@ -137,3 +137,13 @@ def test_shellcheck_findet_nichts_in_den_hilfsskripten() -> None:
             [shellcheck, "--shell=bash", str(AKTION / name)], check=False, capture_output=True, text=True
         )
         assert lauf.returncode == 0, lauf.stdout
+
+
+def test_beide_patch_pruefungen_kennen_die_art_des_laufs() -> None:
+    pruefen = [str(s["run"]) for s in SCHRITTE if "pruefen --patch" in str(s.get("run", ""))]
+    assert len(pruefen) == 2
+    assert all('--art "$STAND_ART"' in p for p in pruefen)
+    for kennung in ("pruefen", "anwenden"):
+        env = _schritt(kennung)["env"]
+        assert isinstance(env, dict)
+        assert env["STAND_ART"] == "${{ inputs.art }}"

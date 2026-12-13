@@ -386,3 +386,85 @@ def test_pr_text_befehl_lehnt_ungueltiges_ab(tmp_path: Path, monkeypatch: pytest
     monkeypatch.setenv("STAND_DOKUMENT", PLAN)
     assert v.main(["pr-text", "--datei", str(tmp_path / "pr.md")]) == 1
     assert not (tmp_path / "pr.md").exists()
+
+
+# --- Regeln je Art ---
+
+
+def _neue_datei(pfad: str, inhalt: str = "x") -> str:
+    return (
+        f"diff --git a/{pfad} b/{pfad}\nnew file mode 100644\nindex 0000000..1111111\n"
+        f"--- /dev/null\n+++ b/{pfad}\n@@ -0,0 +1 @@\n+{inhalt}\n"
+    )
+
+
+NEUER_PLAN = "docs/superpowers/plans/2026-02-02-neu.md"
+NEUE_SPEC = "docs/superpowers/specs/2026-02-02-neu.md"
+
+
+def _grund_paare(verstoesse: list[Verstoss]) -> set[tuple[str, str]]:
+    return {(x.pfad, x.grund) for x in verstoesse}
+
+
+def test_plan_lauf_mit_genau_einer_neuen_plan_datei_ist_in_ordnung() -> None:
+    assert v.pruefe_art(_neue_datei(NEUER_PLAN, "status: freigegeben"), "plan") == []
+
+
+def test_plan_lauf_mit_zusaetzlicher_datei_ist_verstoss() -> None:
+    patch = _neue_datei(NEUER_PLAN) + _neue_datei("src/neu.py")
+    assert _grund_paare(v.pruefe_art(patch, "plan")) == {("src/neu.py", "verbotener_pfad")}
+
+
+def test_plan_lauf_mit_zwei_plan_dateien_ist_verstoss() -> None:
+    zweiter = "docs/superpowers/plans/2026-02-03-zweiter.md"
+    patch = _neue_datei(NEUER_PLAN) + _neue_datei(zweiter)
+    assert _grund_paare(v.pruefe_art(patch, "plan")) == {(zweiter, "verbotener_pfad")}
+
+
+def test_plan_lauf_der_eine_spec_anlegt_ist_verstoss() -> None:
+    assert _grund_paare(v.pruefe_art(_neue_datei(NEUE_SPEC, "status: freigegeben"), "plan")) == {
+        (NEUE_SPEC, "verbotener_pfad")
+    }
+
+
+def test_plan_lauf_der_einen_bestehenden_plan_aendert_ist_verstoss() -> None:
+    patch = "diff --git a/{p} b/{p}\nindex 1111111..2222222 100644\n--- a/{p}\n+++ b/{p}\n@@ -20 +20 @@\n-a\n+b\n"
+    assert _grund_paare(v.pruefe_art(patch.format(p=NEUER_PLAN), "plan")) == {(NEUER_PLAN, "verbotener_pfad")}
+
+
+def test_bau_lauf_der_einen_freigegebenen_plan_anlegt_ist_verstoss() -> None:
+    patch = _neue_datei(NEUER_PLAN, "status: freigegeben")
+    assert _grund_paare(v.pruefe_art(patch, "bau")) == {(NEUER_PLAN, "verbotener_pfad")}
+
+
+def test_bau_lauf_der_eine_spec_anlegt_ist_verstoss() -> None:
+    assert _grund_paare(v.pruefe_art(_neue_datei(NEUE_SPEC), "bau")) == {(NEUE_SPEC, "verbotener_pfad")}
+
+
+def test_bau_lauf_der_einen_plan_nach_specs_verschiebt_ist_verstoss() -> None:
+    patch = f"diff --git a/{PLAN} b/{NEUE_SPEC}\nsimilarity index 100%\nrename from {PLAN}\nrename to {NEUE_SPEC}\n"
+    gefunden = v.pruefe_art(patch, "bau")
+    assert {g for _, g in _grund_paare(gefunden)} == {"verbotener_pfad"}
+    assert {p for p, _ in _grund_paare(gefunden)} <= {PLAN, NEUE_SPEC}
+
+
+def test_bau_lauf_der_einen_plan_loescht_ist_verstoss() -> None:
+    patch = f"diff --git a/{PLAN} b/{PLAN}\ndeleted file mode 100644\nindex 1111111..0000000\n"
+    assert _grund_paare(v.pruefe_art(patch, "bau")) == {(PLAN, "verbotener_pfad")}
+
+
+def test_bau_lauf_darf_code_anlegen_und_plaene_im_text_aendern() -> None:
+    aenderung = (
+        f"diff --git a/{PLAN} b/{PLAN}\nindex 1111111..2222222 100644\n--- a/{PLAN}\n+++ b/{PLAN}\n"
+        "@@ -20 +20 @@\n-a\n+b\n"
+    )
+    assert v.pruefe_art(_neue_datei("src/neu.py") + aenderung, "bau") == []
+
+
+def test_pruefen_mit_art_lehnt_im_cli_ab(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    zusammenfassung = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(zusammenfassung))
+    datei = _patch_datei(tmp_path, _neue_datei(NEUER_PLAN, "status: freigegeben"))
+    assert v.main(["pruefen", "--patch", str(datei), "--art", "plan"]) == 0
+    assert v.main(["pruefen", "--patch", str(datei), "--art", "bau"]) == 1
+    assert f"`{NEUER_PLAN}`" in zusammenfassung.read_text(encoding="utf-8")

@@ -19,9 +19,10 @@ Grund = Literal["verbotener_pfad", "symlink", "binaer", "kopf_geaendert", "zu_gr
 GESAMT: Final = "(gesamter Patch)"
 
 # Komponenten, in denen nie etwas geaendert werden darf (ohne Beachtung der Gross-/Kleinschreibung, in jeder
-# Tiefe): Workflows, Git-Interna, Submodul-Liste, Git-Hooks. "Hooks" meint hier Git-Hooks und Hook-Runner
-# (nicht jeden Ordner namens hooks, den es in Frontend-Code gibt).
-VERBOTENE_KOMPONENTEN: Final = frozenset({".github", ".git", ".gitmodules", ".githooks", ".husky"})
+# Tiefe): Workflows, Git-Interna, Submodul-Liste, Git-Hooks und die Hook-Konfiguration von Agenten (.claude).
+# "Hooks" meint hier Git-Hooks, Hook-Runner und Agenten-Hooks (nicht jeden Ordner namens hooks, den es in
+# Frontend-Code gibt).
+VERBOTENE_KOMPONENTEN: Final = frozenset({".github", ".git", ".gitmodules", ".githooks", ".husky", ".claude"})
 # Dateien, die Hooks einhaengen oder die Pflicht zur Review aendern.
 VERBOTENE_DATEINAMEN: Final = frozenset(
     {".pre-commit-config.yaml", ".pre-commit-hooks.yaml", "lefthook.yml", "lefthook.yaml", "codeowners"}
@@ -75,6 +76,9 @@ class _Abschnitt(BaseModel):
     alt_pfade: list[str] = Field(default_factory=list)
     neu_pfade: list[str] = Field(default_factory=list)
     umbenannt: bool = False
+    kopiert: bool = False
+    alt_null: bool = False
+    neu_null: bool = False
     modi: list[str] = Field(default_factory=list)
     neue_datei: bool = False
     geloescht: bool = False
@@ -187,10 +191,12 @@ def _kopfzeile(a: _Abschnitt, zeile: str) -> None:
         name = _name(zeile.split(" from ", 1)[1], None)
         _hinzu(a.alt_pfade, name)
         a.umbenannt = True
+        a.kopiert = a.kopiert or zeile.startswith("copy ")
     elif zeile.startswith(("rename to ", "copy to ")):
         name = _name(zeile.split(" to ", 1)[1], None)
         _hinzu(a.neu_pfade, name)
         a.umbenannt = True
+        a.kopiert = a.kopiert or zeile.startswith("copy ")
     elif _AEHNLICHKEIT.match(zeile):
         return
     elif _BINAER_ZEILE.match(zeile) or zeile == "GIT binary patch":
@@ -264,6 +270,7 @@ def _lies_namenszeilen(a: _Abschnitt, zeilen: list[str], i: int) -> int:
         msg = "--- ohne folgende +++-Zeile"
         raise _PatchError(msg)
     alt, neu = _datei_name(zeilen[i], "a/"), _datei_name(zeilen[i + 1], "b/")
+    a.alt_null, a.neu_null = alt is None, neu is None
     if alt is not None:
         a.alt_pfade.append(alt)
     if neu is not None:
@@ -329,9 +336,18 @@ def _pfad_problem(pfad: str) -> Literal["verbotener_pfad", "pfad_ungueltig"] | N
     return None
 
 
-def _ist_dokument(pfad: str) -> bool:
+def ist_dokument(pfad: str) -> bool:
+    """Ist der Pfad eine Spec oder ein Plan (Markdown unter docs/superpowers/specs oder plans)?"""
     klein = pfad.casefold()
     return klein.endswith(".md") and klein.startswith(DOKUMENT_PRAEFIXE)
+
+
+def _ist_neu(a: _Abschnitt) -> bool:
+    return a.neue_datei or a.alt_null
+
+
+def _ist_geloescht(a: _Abschnitt) -> bool:
+    return a.geloescht or a.neu_null
 
 
 def _kopf_grenze(seite: list[_Zeile], *, alt: bool) -> int | None:
@@ -360,13 +376,17 @@ def _hunk_beruehrt_kopf(h: _Hunk, *, alt_doc: bool, neu_doc: bool) -> bool:
 def _kopf_geaendert(a: _Abschnitt) -> bool:
     """Aendert, loescht oder ergaenzt der Abschnitt den Kopf einer bestehenden Spec oder eines Plans?
 
-    Eine neue Datei darf ihren Kopf haben (so entsteht ein Plan); bestehende Dokumente nicht.
+    Eine neue Datei darf ihren Kopf haben (so entsteht ein Plan; ob eine Art von Lauf sie ueberhaupt anlegen darf,
+    entscheidet `veroeffentlichen.pruefe_art`). Jede Umbenennung und Kopie eines Dokuments gilt als Aenderung des
+    Kopfes, auch ohne Hunk: Sie legt ein freigegebenes Dokument an oder laesst eines aus dem Report verschwinden.
     """
-    if a.neue_datei:
+    if _ist_neu(a) and not a.umbenannt:
         return False
-    alt_doc = any(_ist_dokument(p) for p in a.alt_pfade)
-    neu_doc = any(_ist_dokument(p) for p in a.neu_pfade)
-    if a.geloescht and alt_doc:
+    alt_doc = any(ist_dokument(p) for p in a.alt_pfade)
+    neu_doc = any(ist_dokument(p) for p in a.neu_pfade)
+    if a.umbenannt and (alt_doc or neu_doc):
+        return True
+    if _ist_geloescht(a) and alt_doc:
         return True
     return any(_hunk_beruehrt_kopf(h, alt_doc=alt_doc, neu_doc=neu_doc) for h in a.hunks)
 
@@ -398,6 +418,33 @@ def _pruefe_abschnitt(a: _Abschnitt) -> list[Verstoss]:
     if _kopf_geaendert(a):
         gefunden.append(Verstoss(pfad=anzeige, grund="kopf_geaendert"))
     return gefunden
+
+
+class Dateiaenderung(BaseModel):
+    """Was der Patch mit einer Datei tut, fuer Regeln, die von der Art des Laufs abhaengen."""
+
+    model_config = ConfigDict(frozen=True)
+
+    pfade: tuple[str, ...]
+    art: Literal["neu", "geloescht", "umbenannt", "kopiert", "geaendert"]
+
+
+def _art(a: _Abschnitt) -> Literal["neu", "geloescht", "umbenannt", "kopiert", "geaendert"]:
+    if a.kopiert:
+        return "kopiert"
+    if a.umbenannt:
+        return "umbenannt"
+    if _ist_neu(a):
+        return "neu"
+    return "geloescht" if _ist_geloescht(a) else "geaendert"
+
+
+def dateiaenderungen(patch: str) -> list[Dateiaenderung]:
+    """Die Dateien des Patches mit allen Pfaden, unter denen sie vorkommen (nur lesbare Abschnitte)."""
+    return [
+        Dateiaenderung(pfade=tuple(dict.fromkeys([*a.alt_pfade, *a.neu_pfade])), art=_art(a))
+        for a in _lies(patch).abschnitte
+    ]
 
 
 def pruefe(patch: str, groesse: int) -> list[Verstoss]:

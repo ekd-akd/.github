@@ -65,7 +65,8 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         STAND_PATCH: ${{ inputs.patch }}
-      run: bash "$ACTION_PATH/py.sh" pruefen --patch "$STAND_PATCH" --quelle eingereicht
+        STAND_ART: ${{ inputs.art }}
+      run: bash "$ACTION_PATH/py.sh" pruefen --patch "$STAND_PATCH" --quelle eingereicht --art "$STAND_ART"
 
     - name: sops laden (gepinnt, SHA256 vor chmod)
       id: sops
@@ -149,6 +150,7 @@ runs:
         BRANCH: ${{ steps.eingaben.outputs.branch }}
         TITEL: ${{ steps.eingaben.outputs.titel }}
         STAND_PATCH: ${{ inputs.patch }}
+        STAND_ART: ${{ inputs.art }}
         STAND_DOKUMENT: ${{ inputs.dokument }}
         APP_SLUG: ${{ steps.app.outputs.app-slug }}
       run: |
@@ -165,7 +167,8 @@ runs:
         git apply --index -- "$patch"
         git -c core.quotepath=true -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.renames=true \
           diff --cached --binary --no-color --no-ext-diff --no-textconv -M > "$ergebnis"
-        bash "$ACTION_PATH/py.sh" pruefen --patch "$ergebnis" --quelle "von git nach dem Anwenden erzeugt"
+        bash "$ACTION_PATH/py.sh" pruefen --patch "$ergebnis" --art "$STAND_ART" \
+          --quelle "von git nach dem Anwenden erzeugt"
         git -c core.hooksPath=/dev/null -c commit.gpgsign=false \
           -c user.name="${APP_SLUG}[bot]" -c user.email="${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com" \
           commit -m "$TITEL" -m "Quelle: ${STAND_DOKUMENT}"

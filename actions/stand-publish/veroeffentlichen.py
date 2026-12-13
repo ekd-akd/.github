@@ -18,11 +18,20 @@ import subprocess
 import sys
 import urllib.request
 from pathlib import Path
-from typing import Final, Literal
+from typing import Final, Literal, get_args
 
 from pydantic import BaseModel, ValidationError
 
-from patch_pruefen import MAX_PATCH_BYTES, Grund, Verstoss, pruefe
+from patch_pruefen import (
+    GESAMT,
+    MAX_PATCH_BYTES,
+    Dateiaenderung,
+    Grund,
+    Verstoss,
+    dateiaenderungen,
+    ist_dokument,
+    pruefe,
+)
 
 Art = Literal["plan", "bau"]
 AppName = Literal["STAND_APP_ID", "STAND_APP_KEY"]
@@ -204,7 +213,11 @@ def lade_sops(url: str, sha256: str, ziel: Path) -> Path:
 
 
 def entschluessele(sops: Path, datei: Path, name: AppName, age_key: Path) -> str:
-    """Entschluesselt genau einen Schluessel der dotenv-Datei; die uebrigen Werte werden nie entschluesselt."""
+    """Entschluesselt die Datei fuer genau einen Schluessel; nur dessen Wert wird ausgegeben.
+
+    sops entschluesselt dabei intern die ganze Datei, um das MAC zu pruefen; die uebrigen Werte verlassen den
+    sops-Prozess aber nie.
+    """
     if not age_key.is_file() or not os.access(age_key, os.R_OK):
         msg = f"age-Schluesseldatei fuer {name} nicht lesbar"
         raise ZugangError(msg)
@@ -225,12 +238,53 @@ def entschluessele(sops: Path, datei: Path, name: AppName, age_key: Path) -> str
 # --- Patch pruefen ---
 
 
-def pruefe_datei(patch: Path) -> list[Verstoss]:
-    """Prueft eine Patch-Datei; zu grosse Dateien werden gar nicht erst gelesen."""
+def _ist_plan_datei(pfad: str) -> bool:
+    treffer = _DOKUMENT.fullmatch(pfad)
+    return bool(treffer) and treffer is not None and treffer.group(1) == "plans"
+
+
+def _pruefe_plan(aenderungen: list[Dateiaenderung]) -> list[Verstoss]:
+    """Ein Plan-Lauf legt genau eine neue Plan-Datei an und sonst nichts."""
+    gefunden: list[Verstoss] = []
+    angelegt = False
+    for a in aenderungen:
+        ok = a.art == "neu" and len(a.pfade) == 1 and _ist_plan_datei(a.pfade[0]) and not angelegt
+        angelegt = angelegt or ok
+        if not ok:
+            gefunden.append(Verstoss(pfad=a.pfade[0] if a.pfade else GESAMT, grund="verbotener_pfad"))
+    return gefunden
+
+
+def _pruefe_bau(aenderungen: list[Dateiaenderung]) -> list[Verstoss]:
+    """Ein Bau-Lauf darf keine Spec und keinen Plan anlegen, loeschen, umbenennen oder kopieren."""
+    return [
+        Verstoss(pfad=next(p for p in a.pfade if ist_dokument(p)), grund="verbotener_pfad")
+        for a in aenderungen
+        if a.art != "geaendert" and any(ist_dokument(p) for p in a.pfade)
+    ]
+
+
+def pruefe_art(patch: str, art: Art) -> list[Verstoss]:
+    """Regeln, die von der Art des Laufs abhaengen.
+
+    Nur Menschen setzen den Status einer Spec oder eines Plans: `plan` darf genau eine neue Plan-Datei liefern,
+    `bau` keine Spec und keinen Plan neu anlegen, loeschen, umbenennen oder kopieren (Inhalte bestehender Plaene
+    ausserhalb des Kopfes darf er aendern; den Kopf schuetzt `patch_pruefen.pruefe`).
+    """
+    aenderungen = dateiaenderungen(patch)
+    return _pruefe_plan(aenderungen) if art == "plan" else _pruefe_bau(aenderungen)
+
+
+def pruefe_datei(patch: Path, art: Art | None = None) -> list[Verstoss]:
+    """Prueft eine Patch-Datei (mit den Regeln der Art, falls angegeben); zu grosse werden nicht gelesen."""
     groesse = patch.stat().st_size
     if groesse > MAX_PATCH_BYTES:
         return pruefe("", groesse)
-    return pruefe(patch.read_bytes().decode("utf-8", "surrogateescape"), groesse)
+    text = patch.read_bytes().decode("utf-8", "surrogateescape")
+    verstoesse = pruefe(text, groesse)
+    if art is not None:
+        verstoesse += pruefe_art(text, art)
+    return list(dict.fromkeys(verstoesse))
 
 
 def _code(text: str) -> str:
@@ -357,9 +411,9 @@ def _befehl_zugang() -> int:
     return 0
 
 
-def _befehl_pruefen(patch: Path, quelle: str) -> int:
+def _befehl_pruefen(patch: Path, quelle: str, art: Art | None) -> int:
     try:
-        verstoesse = pruefe_datei(patch)
+        verstoesse = pruefe_datei(patch, art)
     except OSError:
         return _fehler("Patch-Datei nicht lesbar")
     _summary(zusammenfassung(verstoesse, quelle))
@@ -389,6 +443,7 @@ def main(argv: list[str] | None = None) -> int:
     pruefen = unter.add_parser("pruefen")
     pruefen.add_argument("--patch", type=Path, required=True)
     pruefen.add_argument("--quelle", default="eingereicht")
+    pruefen.add_argument("--art", choices=get_args(Art))
     text = unter.add_parser("pr-text")
     text.add_argument("--datei", type=Path, required=True)
     belegt = unter.add_parser("belegt")
@@ -402,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.befehl == "zugang":
         return _befehl_zugang()
     if args.befehl == "pruefen":
-        return _befehl_pruefen(args.patch, args.quelle)
+        return _befehl_pruefen(args.patch, args.quelle, args.art)
     if args.befehl == "pr-text":
         return _befehl_pr_text(args.datei)
     return _befehl_belegt(branch_vorhanden=args.branch_vorhanden == "true", offene_prs=args.offene_prs)
