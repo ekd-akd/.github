@@ -17,8 +17,8 @@ name: stand-next
 # Standardbranch. Die Concurrency-Gruppe dieses Workflows heisst stand-next-<repo>; der Aufrufer darf keine
 # gleichnamige Gruppe verwenden (sonst blockiert er sich selbst).
 #
-# Verweise auf andere Repos: `@main` und der Platzhalter bei agent-paket sind NICHT gepinnt, weil die Teile noch nicht
-# gemergt sind. Nach dem Merge auf die volle SHA des gemergten Standes pinnen.
+# Verweise auf andere Repos sind auf volle SHAs gepinnt: Aktionen aus diesem Repo auf den Stand von PR 24 (fd21b5e),
+# agent-paket auf den Tag v1.2.0 von bartixcloud/workflows (86f0d69). Beim naechsten Stand bewusst anheben.
 on:
   workflow_call:
     inputs:
@@ -62,7 +62,7 @@ on:
         type: string
         required: false
         # Platzhalter: nach dem Merge von feat/stand-agent auf die volle SHA pinnen.
-        default: "git+https://github.com/bartixcloud/workflows@main#subdirectory=tools/stand-agent"
+        default: "git+https://github.com/bartixcloud/workflows@86f0d69f5af33e10f1c0488e9acf2cfd3b60cc88#subdirectory=tools/stand-agent"
       standards-sha:
         description: "Stand von astrojones/standards (volle SHA), schreibgeschuetzt neben Agent und Bau."
         type: string
@@ -127,7 +127,7 @@ jobs:
 
       # Nur die Cache-Pfade: stand laedt sein Python 3.14 selbst (uv, Netz offen), und uv hat kein setup-python noetig.
       # Nach dem Checkout, damit auch die lokale Kopie der Action (Tests) gefunden wird.
-      - uses: ekd-akd/.github/actions/python-toolcache@main
+      - uses: ekd-akd/.github/actions/python-toolcache@fd21b5e2abaf9b983c82a3b6a5005f46f7f33605
         id: toolcache
         with:
           mit-venv: "false"
@@ -264,7 +264,7 @@ jobs:
           ref: ${{ needs.report.outputs.sha }}
           persist-credentials: false
 
-      - uses: ekd-akd/.github/actions/python-toolcache@main
+      - uses: ekd-akd/.github/actions/python-toolcache@fd21b5e2abaf9b983c82a3b6a5005f46f7f33605
         id: toolcache
 
       # Aus dem oeffentlichen Repo am gepinnten Stand, ausserhalb des Checkouts (sonst wuerde es im Diff auftauchen).
@@ -289,7 +289,7 @@ jobs:
           path: ${{ runner.temp }}/stand-report
 
       # Direkt vor pax: nur OLLAMA_API_KEY, maskiert, in der Umgebung der folgenden Schritte.
-      - uses: ekd-akd/.github/actions/sops-env@main
+      - uses: ekd-akd/.github/actions/sops-env@fd21b5e2abaf9b983c82a3b6a5005f46f7f33605
         with:
           datei: ${{ inputs.sops-datei }}
           namen: OLLAMA_API_KEY
@@ -485,7 +485,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # Mit einem Stand-in (Tests) kein echtes Credential: es bekaeme einen fremden Prozess nur zu sehen.
-      - uses: ekd-akd/.github/actions/sops-env@main
+      - uses: ekd-akd/.github/actions/sops-env@fd21b5e2abaf9b983c82a3b6a5005f46f7f33605
         if: ${{ inputs.agent-url == '' }}
         with:
           datei: ${{ inputs.sops-datei }}
@@ -500,7 +500,7 @@ jobs:
 
       - name: Bau als nobody
         id: sandbox
-        uses: ekd-akd/.github/actions/agent-sandbox@main
+        uses: ekd-akd/.github/actions/agent-sandbox@fd21b5e2abaf9b983c82a3b6a5005f46f7f33605
         with:
           agent: ${{ inputs.bauagent }}
           agent-url: ${{ steps.agent.outputs.url }}
@@ -575,7 +575,7 @@ jobs:
           ref: ${{ needs.report.outputs.sha }}
           persist-credentials: false
 
-      - uses: ekd-akd/.github/actions/python-toolcache@main
+      - uses: ekd-akd/.github/actions/python-toolcache@fd21b5e2abaf9b983c82a3b6a5005f46f7f33605
         with:
           mit-venv: "false"
 
@@ -625,7 +625,7 @@ jobs:
 
       - name: Veroeffentlichen
         id: publish
-        uses: ekd-akd/.github/actions/stand-publish@main
+        uses: ekd-akd/.github/actions/stand-publish@fd21b5e2abaf9b983c82a3b6a5005f46f7f33605
         with:
           patch: ${{ steps.patch.outputs.patch }}
           art: ${{ steps.patch.outputs.art }}
