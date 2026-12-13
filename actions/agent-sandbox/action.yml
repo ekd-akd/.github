@@ -84,7 +84,7 @@ runs:
         SANDBOX_WORK_DIR: ${{ inputs.work-dir }}
         SANDBOX_STANDARDS: ${{ inputs.standards-path }}
         SANDBOX_MAX_TURNS: ${{ inputs.max-turns }}
-        SANDBOX_TIMEOUT_SECONDS: ${{ fromJSON(inputs.timeout-minutes) * 60 }}
+        SANDBOX_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         SANDBOX_WORKSPACE: ${{ github.workspace }}
         # The runner image stays as it is: system Python, uv caches and environment below the temp directory.
         # The agent never sees any of this; sandbox.py builds its environment from scratch.

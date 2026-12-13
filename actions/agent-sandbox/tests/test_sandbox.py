@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import tarfile
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -169,16 +170,21 @@ def test_starte_als_nobody_verweigert_leeren_befehl(tmp_path):
 @pytest.mark.skipif(
     os.geteuid() != 0 or shutil.which("setpriv") is None, reason="needs root and setpriv (runs on the akd runner)"
 )
-def test_starte_als_nobody_laeuft_wirklich_als_nobody(tmp_path):
-    Path(tmp_path).chmod(0o777)
-    ziel = tmp_path / "uid"
+def test_starte_als_nobody_laeuft_wirklich_als_nobody():
+    # pytest's own tmp dirs are not traversable for nobody; a plain directory below /tmp is
+    arbeit = Path(tempfile.mkdtemp(prefix="sandbox-test-", dir="/tmp"))
+    arbeit.chmod(0o777)
+    ziel = arbeit / "uid"
     code = sandbox.starte_als_nobody(
         ["/bin/sh", "-c", f"id -u > {ziel}; id -G >> {ziel}; test ! -r /etc/shadow"],
-        tmp_path,
+        arbeit,
         {"PATH": "/usr/bin:/bin"},
     )
-    assert code == 0
-    zeilen = ziel.read_text().split("\n")
+    try:
+        assert code == 0
+        zeilen = ziel.read_text().split("\n")
+    finally:
+        shutil.rmtree(arbeit)
     assert zeilen[0] == "65534"
     assert zeilen[1].split() == ["65534"] or zeilen[1].strip() == ""  # no supplementary groups
 

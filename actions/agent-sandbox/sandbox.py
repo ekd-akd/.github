@@ -567,7 +567,8 @@ def _optional(env: Mapping[str, str], name: str) -> str | None:
 def eingabe_aus_env(env: Mapping[str, str]) -> Eingabe:
     """Build the input from the SANDBOX_* variables the composite action sets."""
     standards = _optional(env, "SANDBOX_STANDARDS")
-    zeitlimit = _optional(env, "SANDBOX_TIMEOUT_SECONDS")
+    minuten = _optional(env, "SANDBOX_TIMEOUT_MINUTES")
+    zeitlimit = int(minuten) * 60 if minuten else None
     return Eingabe.model_validate(
         {
             "agent": env.get("SANDBOX_AGENT", ""),
