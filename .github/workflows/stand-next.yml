@@ -121,15 +121,16 @@ jobs:
             exit 1
           fi
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       # Nur die Cache-Pfade: stand laedt sein Python 3.14 selbst (uv, Netz offen), und uv hat kein setup-python noetig.
+      # Nach dem Checkout, damit auch die lokale Kopie der Action (Tests) gefunden wird.
       - uses: ekd-akd/.github/actions/python-toolcache@main
         id: toolcache
         with:
           mit-venv: "false"
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
 
       # Alle Folgejobs arbeiten auf genau diesem Stand, auch wenn der Standardbranch zwischendurch weiterlaeuft.
       - name: Stand des Checkouts festhalten
@@ -258,13 +259,13 @@ jobs:
       item: ${{ steps.auswerten.outputs.item }}
       plan_pfad: ${{ steps.auswerten.outputs.plan_pfad }}
     steps:
-      - uses: ekd-akd/.github/actions/python-toolcache@main
-        id: toolcache
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.report.outputs.sha }}
           persist-credentials: false
+
+      - uses: ekd-akd/.github/actions/python-toolcache@main
+        id: toolcache
 
       # Aus dem oeffentlichen Repo am gepinnten Stand, ausserhalb des Checkouts (sonst wuerde es im Diff auftauchen).
       - name: Standards laden
@@ -568,15 +569,15 @@ jobs:
       aktion: ${{ steps.publish.outputs.aktion }}
       pr_url: ${{ steps.publish.outputs.pr-url }}
     steps:
-      - uses: ekd-akd/.github/actions/python-toolcache@main
-        with:
-          mit-venv: "false"
-
       # Im Wurzelverzeichnis des Workspace: stand-publish ruft git dort auf.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.report.outputs.sha }}
           persist-credentials: false
+
+      - uses: ekd-akd/.github/actions/python-toolcache@main
+        with:
+          mit-venv: "false"
 
       - name: Plan holen
         if: ${{ needs.waehle.outputs.wahl == 'planen' }}
