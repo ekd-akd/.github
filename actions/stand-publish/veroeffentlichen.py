@@ -42,6 +42,7 @@ _DOKUMENT: Final = re.compile(r"^docs/superpowers/(specs|plans)/([A-Za-z0-9][A-Z
 _PEM_ENDE: Final = re.compile(r"-----END [A-Z ]*PRIVATE KEY-----")
 _PEM_ANFANG: Final = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
 _ZEILENUMBRUCH: Final = re.compile(r"\\n|\r\n|\n|\r")
+_PEM_ZEILENLAENGE: Final = 64
 # Kuerzere Teile maskiert GitHub zwar auch, sie wuerden aber beliebige Stellen im Log schwaerzen.
 _MASKE_MINDESTLAENGE: Final = 4
 _SOPS_MAX_BYTES: Final = 200 * 1024 * 1024
@@ -171,7 +172,26 @@ def normalisiere_app_key(roh: str) -> str:
     if not (_PEM_ANFANG.search(wert) and _PEM_ENDE.search(wert)):
         msg = "STAND_APP_KEY ist weder ein PEM-Schluessel noch base64 davon"
         raise ZugangError(msg)
-    return "\\n".join(teil for teil in _ZEILENUMBRUCH.split(wert))
+    teile = _ZEILENUMBRUCH.split(wert)
+    if not _PEM_ANFANG.fullmatch(teile[0].strip()):
+        teile = _zeilen_wiederherstellen(wert)
+    return "\\n".join(teile)
+
+
+def _zeilen_wiederherstellen(wert: str) -> list[str]:
+    """PEM, dem beim Ablegen alle Zeilenumbrueche fehlen (Kopf, Koerper und Fuss in einer Zeile): neu umbrechen.
+
+    Ohne die Umbrueche liest Node den Schluessel nicht (DECODER routines::unsupported).
+    """
+    treffer = re.fullmatch(
+        r"\s*(-----BEGIN [A-Z ]*PRIVATE KEY-----)(.*?)(-----END [A-Z ]*PRIVATE KEY-----)\s*", wert, flags=re.DOTALL
+    )
+    koerper = re.sub(r"\s+|\\n", "", treffer.group(2)) if treffer else ""
+    if not (treffer and re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", koerper)):
+        msg = "STAND_APP_KEY ist weder ein PEM-Schluessel noch base64 davon"
+        raise ZugangError(msg)
+    zeilen = [koerper[i : i + _PEM_ZEILENLAENGE] for i in range(0, len(koerper), _PEM_ZEILENLAENGE)]
+    return [treffer.group(1), *zeilen, treffer.group(3)]
 
 
 def maskier_werte(*rohwerte: str) -> list[str]:
