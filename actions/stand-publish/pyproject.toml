@@ -1,0 +1,165 @@
+# Tooling nach astrojones/standards (python/pyproject.canonical.toml @ fd46e098aaa6f5ee10a6c106863f37e44ea8b914).
+#
+# Abweichungen von der kanonischen Datei, alle mit Grund:
+#   - requires-python >=3.13 / py313: Der Runner hat nur das System-Python 3.13.5 (kein 3.14).
+#   - Kein src-Layout, kein Build: Die Module liegen flach neben action.yml und werden dort direkt gestartet
+#     (`[tool.uv] package = false`). Darum zeigt die Abdeckung auf die Module statt auf `src`.
+#   - Dev-Gruppe ohne pytest-asyncio und pre-commit (kein async-Code, kein eigener Hook-Lauf in diesem Verzeichnis);
+#     dafuer pyyaml/types-pyyaml fuer den Vertragstest von action.yml.
+
+[project]
+name = "stand-publish"
+version = "0.1.0"
+description = "Patch-Pruefung und Veroeffentlichen fuer die Stand-Aktion"
+requires-python = ">=3.13"
+license = { text = "MIT" }
+dependencies = [
+    "pydantic>=2.14",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2",
+    "pytest-cov>=7.1",
+    "ruff>=0.17",
+    "ty>=1.2.0",
+    "pyyaml>=6.0",
+    "types-pyyaml>=6.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+src = [".", "tests"]
+exclude = [".git", ".venv", "build", "dist", "__pycache__"]
+
+[tool.ruff.lint]
+preview = true
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "TID",
+    "TC",
+    "BLE",
+    "TRY",
+    "EM",
+    "RSE",
+    "N",
+    "UP",
+    "B",
+    "A",
+    "C4",
+    "complex-structure",
+    "SIM",
+    "RUF",
+    "PL",
+    "PIE",
+    "PERF",
+    "FURB",
+    "RET",
+    "DTZ",
+    "any-type",
+    "FIX",
+    "ERA",
+    "T10",
+    "PTH",
+    "LOG",
+    "G",
+    "PT",
+    "D",
+    "S",
+    "FLY",
+    "ARG",
+    "blanket-type-ignore",
+    "blanket-noqa",
+]
+ignore = [
+    "import-outside-top-level",
+    "unused-suppression-comment",
+]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-args = 5
+max-positional-args = 5
+max-statements = 50
+max-branches = 12
+max-returns = 6
+max-nested-blocks = 5
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = [
+    "assert",
+    "banned-api",
+    "magic-value-comparison",
+    "unused-self",
+    "undocumented-public-module",
+    "undocumented-public-method",
+    "undocumented-public-function",
+    "undocumented-public-package",
+    "undocumented-public-init",
+    "S",
+    "ARG",
+    "commented-out-code",
+    "PLC",
+    "SIM",
+    "TRY",
+    "RET",
+    "unused-async",
+    "PT",
+]
+# sops laeuft mit fester Argumentliste (nie ueber eine Shell), die Befehle kommen aus dem Code. Die Download-URL
+# kommt aus sops_url (https, gepinnte Version); file: braucht nur der Test.
+"veroeffentlichen.py" = [
+    "suspicious-subprocess-import",
+    "subprocess-without-shell-equals-true",
+    "suspicious-url-open-usage",
+]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-pytest-style]
+raises-extend-require-match-for = [
+    "pydantic.ValidationError",
+    "pydantic_core._pydantic_core.ValidationError",
+    "AttributeError",
+    "FileNotFoundError",
+    "asyncio.CancelledError",
+]
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ty.rules]
+import-not-found = "error"
+unresolved-reference = "error"
+invalid-assignment = "error"
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = [
+    "-v",
+    "--strict-markers",
+    "--cov=patch_pruefen",
+    "--cov=veroeffentlichen",
+    "--cov-report=term-missing",
+]
+filterwarnings = ["error::DeprecationWarning"]
+
+[tool.coverage.report]
+precision = 2
+show_missing = true
+skip_covered = false
