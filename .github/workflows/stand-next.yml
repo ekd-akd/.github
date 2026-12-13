@@ -1,0 +1,632 @@
+name: stand-next
+
+# Stand-Aktion: aus dem Stand-Report den naechsten Schritt waehlen, eine freigegebene Spec planen oder einen
+# freigegebenen Plan bauen und das Ergebnis als PR abliefern. Ein Lauf liefert genau einen PR oder `keine`.
+#
+#   report         Stand-Report (bartixcloud/workflows, actions/stand), belegte Vorhaben (Branch stand/* oder offener PR),
+#                  Kandidaten ohne Modell. Ohne freien Kandidaten enden die Folgejobs: `keine` oder `belegt`.
+#   waehle         Auswahl und, bei einer Spec, der Plan: pydantic/pax-action mit einem eigenen Agenten ohne Shell.
+#                  Eigener Job, weil OLLAMA_API_KEY in der Umgebung aller Schritte steht; er wird nach pax geleert.
+#   bau            Nur bei `bauen`: der Bauagent als Prozess `nobody` auf einer Kopie (actions/agent-sandbox), Gate, Patch.
+#   veroeffentlichen  Patch pruefen, Branch, PR mit dem Token der App akd-stand (actions/stand-publish). Kein Agent.
+#
+# Keine GitHub-Secrets: Geheimnisse liegen sops-verschluesselt im Repo (Eingabe sops-datei) und werden als root mit
+# dem Box-Schluessel entschluesselt (actions/sops-env). Alle Jobs laufen auf runs-on (Vorgabe [self-hosted, akd]).
+#
+# Aufrufer: Job mit `permissions: contents: read, pull-requests: read`, ausgeloest per workflow_dispatch auf dem
+# Standardbranch. Die Concurrency-Gruppe dieses Workflows heisst stand-next-<repo>; der Aufrufer darf keine
+# gleichnamige Gruppe verwenden (sonst blockiert er sich selbst).
+#
+# Verweise auf andere Repos: `@main` und der Platzhalter bei agent-paket sind NICHT gepinnt, weil die Teile noch nicht
+# gemergt sind. Nach dem Merge auf die volle SHA des gemergten Standes pinnen.
+on:
+  workflow_call:
+    inputs:
+      vorhaben:
+        description: "Optional: woran gearbeitet werden soll; nur Kandidaten, die es beruehren, werden gewaehlt."
+        type: string
+        required: false
+        default: ""
+      runs-on:
+        description: "Runner-Labels als JSON-Array."
+        type: string
+        required: false
+        default: '["self-hosted","akd"]'
+      bauagent:
+        description: "Agent fuer den Bau: claude (Abo-Token) oder opencode (Ollama Cloud)."
+        type: string
+        required: false
+        default: opencode
+      modell:
+        description: "Modell des Bauagenten (claude: Claude-Modell; opencode: Ollama-Cloud-Name ohne Anbieter). Leer: sonnet bzw. deepseek-v4.1-flash."
+        type: string
+        required: false
+        default: ""
+      wahl-modell:
+        description: "Modell fuer Auswahl und Plan, als Pax-Kennung. Der Name aendert sich mit dem Angebot, darum eine Eingabe."
+        type: string
+        required: false
+        default: "ollama:deepseek-v4.1-flash"
+      sops-datei:
+        description: "sops-verschluesselte dotenv-Datei im Repo (OLLAMA_API_KEY, CLAUDE_CODE_OAUTH_TOKEN, STAND_APP_ID, STAND_APP_KEY)."
+        type: string
+        required: false
+        default: secrets/stand.enc.env
+      gate-befehl:
+        description: "Gate des Baus (laeuft als nobody in der geaenderten Kopie; Exit 0 = bestanden). Vorgabe: Gate der Standards fuer Python."
+        type: string
+        required: false
+        default: "uv sync && uv run ruff check && uv run ruff format --check && uv run ty check && uv run pytest"
+      agent-paket:
+        description: "Quelle des Auswahl-Agenten (pip/uv): Pfad oder git+https-URL von tools/stand-agent in bartixcloud/workflows."
+        type: string
+        required: false
+        # Platzhalter: nach dem Merge von feat/stand-agent auf die volle SHA pinnen.
+        default: "git+https://github.com/bartixcloud/workflows@main#subdirectory=tools/stand-agent"
+      standards-sha:
+        description: "Stand von astrojones/standards (volle SHA), schreibgeschuetzt neben Agent und Bau."
+        type: string
+        required: false
+        default: fd46e098aaa6f5ee10a6c106863f37e44ea8b914
+      agent-url:
+        description: "Nur fuer Tests: Stand-in statt der gepinnten Agenten-Binaerdatei. https://... oder file:<Pfad im Repo>. Verlangt agent-sha256."
+        type: string
+        required: false
+        default: ""
+      agent-sha256:
+        description: "SHA256 der Datei bei agent-url."
+        type: string
+        required: false
+        default: ""
+    outputs:
+      aktion:
+        description: "planen oder bauen (PR geoeffnet), belegt (Branch oder offener PR bestand schon), keine (nichts Freigegebenes zu tun)."
+        value: >-
+          ${{ (jobs.veroeffentlichen.outputs.aktion == 'veroeffentlicht' && jobs.waehle.outputs.wahl)
+          || jobs.veroeffentlichen.outputs.aktion
+          || (jobs.waehle.outputs.wahl == 'keine' && 'keine')
+          || jobs.report.outputs.ende }}
+      pr-url:
+        description: "URL des geoeffneten PR; leer ohne PR."
+        value: ${{ jobs.veroeffentlichen.outputs.pr_url }}
+
+permissions: {}
+
+concurrency:
+  group: stand-next-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.sha.outputs.sha }}
+      ende: ${{ steps.kandidaten.outputs.ende }}
+      belegt: ${{ steps.belegt.outputs.belegt }}
+    steps:
+      - name: Nur auf dem Standardbranch
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          STANDARDBRANCH: ${{ github.event.repository.default_branch }}
+          REF_TYP: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          if [ "$REF_TYP" != branch ] || [ "$REF_NAME" != "$STANDARDBRANCH" ]; then
+            echo "::error::Die Stand-Aktion laeuft nur auf dem Standardbranch (${STANDARDBRANCH}), nicht auf ${REF_NAME}"
+            exit 1
+          fi
+
+      # Nur die Cache-Pfade: stand laedt sein Python 3.14 selbst (uv, Netz offen), und uv hat kein setup-python noetig.
+      - uses: ekd-akd/.github/actions/python-toolcache@main
+        id: toolcache
+        with:
+          mit-venv: "false"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Alle Folgejobs arbeiten auf genau diesem Stand, auch wenn der Standardbranch zwischendurch weiterlaeuft.
+      - name: Stand des Checkouts festhalten
+        id: sha
+        shell: bash
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # RUNNER_TOOL_CACHE: setup-uv legt uv sonst unter /opt/hostedtoolcache ab (Runner-Image bleibt unveraendert).
+      # Die Tag v1.2.0 fehlt noch: volle SHA des gemergten Standes (Merge PR 13), nach dem Tag auf dessen SHA pinnen.
+      - name: Stand-Report
+        id: stand
+        uses: bartixcloud/workflows/actions/stand@146b143500652e1046b471b3d7b7bb7ae5564c05
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.temp }}/toolcache
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/stand-venv
+        with:
+          command: report
+
+      - name: Report als Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stand-report
+          path: |
+            ${{ runner.temp }}/stand.json
+            ${{ runner.temp }}/stand.md
+          if-no-files-found: error
+          retention-days: 3
+
+      # Vorfilter. Massgeblich ist die Pruefung im Veroeffentlichen-Schritt; hier spart sie nur ein Modell.
+      # Branches ueber die API: der Checkout hat bewusst keine Zugangsdaten.
+      - name: Belegte Vorhaben (Branch stand/* oder offener PR)
+        id: belegt
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_PROMPT_DISABLED: "1"
+        run: |
+          set -euo pipefail
+          zweige="$(gh api --paginate "repos/${GH_REPO}/git/matching-refs/heads/stand/" --jq '.[].ref | ltrimstr("refs/heads/")')"
+          offen="$(gh pr list --state open --limit 200 --json headRefName --jq '.[].headRefName')"
+          belegt="$(printf '%s\n%s\n' "$zweige" "$offen" | grep -E '^stand/[A-Za-z0-9._/-]+$' | sort -u || true)"
+          marke="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+          {
+            echo "belegt<<${marke}"
+            echo "$belegt"
+            echo "${marke}"
+          } >> "$GITHUB_OUTPUT"
+          echo "belegt: $(printf '%s' "$belegt" | grep -c . || true) Branch(es)"
+
+      # Kandidaten ohne Modell (stand_agent.kandidaten): mit und ohne die belegten. Ohne freien Kandidaten kein Modell.
+      - name: Kandidaten und Stand des Slice
+        id: kandidaten
+        shell: bash
+        env:
+          STAND_JSON: ${{ steps.stand.outputs.json }}
+          BELEGT: ${{ steps.belegt.outputs.belegt }}
+          AGENT_PAKET: ${{ inputs.agent-paket }}
+        run: |
+          set -euo pipefail
+          uv run --no-project --no-python-downloads --python /usr/bin/python3 \
+            --with 'pydantic>=2.14' --with "$AGENT_PAKET" python -I - <<'PYEOF'
+          import os
+          from pathlib import Path
+
+          from stand_agent.kandidaten import branch_name, kandidaten
+          from stand_agent.modelle import Report, Status
+
+          report = Report.model_validate_json(Path(os.environ["STAND_JSON"]).read_text(encoding="utf-8"))
+          belegt = frozenset(z.strip() for z in os.environ["BELEGT"].splitlines() if z.strip())
+          alle = kandidaten(report, frozenset())
+          frei = kandidaten(report, belegt)
+          blockiert = sorted(branch_name(k) for k in alle if branch_name(k) in belegt)
+
+          # Stand des Slice: Specs, davon mit Plan, davon fertig (Spec fertig oder alle gueltigen Plaene fertig).
+          kein_plan = {Status.VERWORFEN, Status.REFERENZ}
+          geplant = fertig = 0
+          for spec in report.specs:
+              plaene = [p for p in spec.plaene if p.status not in kein_plan]
+              geplant += bool(plaene)
+              fertig += spec.status is Status.FERTIG or (bool(plaene) and all(p.status is Status.FERTIG for p in plaene))
+
+          ende = "" if frei else ("belegt" if blockiert else "keine")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as ziel:
+              ziel.write(f"ende={ende}\nfrei={len(frei)}\n")
+          zeilen = ["## Auswahl", ""]
+          if frei:
+              zeilen.append(f"{len(frei)} freie Kandidat(en): " + ", ".join(f"{k.art} `{k.pfad}`" for k in frei))
+          elif blockiert:
+              zeilen.append("Aktion: **belegt**. Kein Modell, kein PR: fuer die Kandidaten besteht schon ein Branch oder ein offener PR.")
+              zeilen += [f"- `{b}`" for b in blockiert]
+          else:
+              zeilen.append(
+                  "Aktion: **keine**. Nichts Freigegebenes ohne Plan und kein freigegebener Plan: das braucht den Design-Dialog."
+              )
+          if not frei:
+              zeilen += [
+                  "",
+                  f"Stand des Slice: {len(report.specs)} Spec(s), davon {geplant} geplant, davon {fertig} fertig; "
+                  f"{len(report.ohne_spec)} Plan/Plaene ohne Spec, {len(report.ungueltig)} ungueltige(s) Dokument(e).",
+              ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as ziel:
+              ziel.write("\n".join(zeilen) + "\n")
+          PYEOF
+
+      - name: Probe, nichts unter HOME oder im Toolcache des Images geaendert
+        if: always()
+        shell: bash
+        env:
+          STAMP: ${{ steps.toolcache.outputs.stamp }}
+        run: |
+          if [ -n "$STAMP" ] && [ -e "$STAMP" ]; then
+            geaendert="$(find "$HOME" /opt/hostedtoolcache -xdev -newer "$STAMP" 2>/dev/null | head -20 || true)"
+            if [ -n "$geaendert" ]; then echo "::warning::Schreibzugriffe ausserhalb von RUNNER_TEMP:"; echo "$geaendert"; else echo "ok: nichts unter HOME oder /opt/hostedtoolcache geaendert"; fi
+          fi
+
+  waehle:
+    needs: report
+    if: ${{ needs.report.outputs.ende == '' }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      wahl: ${{ steps.auswerten.outputs.wahl }}
+      item: ${{ steps.auswerten.outputs.item }}
+      plan_pfad: ${{ steps.auswerten.outputs.plan_pfad }}
+    steps:
+      - uses: ekd-akd/.github/actions/python-toolcache@main
+        id: toolcache
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.report.outputs.sha }}
+          persist-credentials: false
+
+      # Aus dem oeffentlichen Repo am gepinnten Stand, ausserhalb des Checkouts (sonst wuerde es im Diff auftauchen).
+      - name: Standards laden
+        shell: bash
+        env:
+          STANDARDS_SHA: ${{ inputs.standards-sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          [[ "$STANDARDS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::standards-sha muss eine volle SHA sein"; exit 1; }
+          ziel="$RUNNER_TEMP/standards"
+          git init -q "$ziel"
+          git -C "$ziel" fetch -q --depth 1 https://github.com/astrojones/standards.git "$STANDARDS_SHA"
+          git -C "$ziel" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          [ "$(git -C "$ziel" rev-parse HEAD)" = "$STANDARDS_SHA" ]
+
+      - name: Report holen
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: stand-report
+          path: ${{ runner.temp }}/stand-report
+
+      # Direkt vor pax: nur OLLAMA_API_KEY, maskiert, in der Umgebung der folgenden Schritte.
+      - uses: ekd-akd/.github/actions/sops-env@main
+        with:
+          datei: ${{ inputs.sops-datei }}
+          namen: OLLAMA_API_KEY
+
+      # Pax 0.78.0: die Vorgabe 0.77.0 reicht den Prompt nicht an das Modell durch (Spike, Folge 7).
+      # RUNNER_TOOL_CACHE kann nicht ueber GITHUB_ENV gesetzt werden; setup-python (in pax) braucht den Toolcache aus
+      # python-toolcache, weil es fuer Debian 13 keine Builds gibt (Spike, Folge 1).
+      - name: Auswahl und Plan (pax-action, Agent ohne Shell)
+        id: pax
+        uses: pydantic/pax-action@d412d84c6fb376c4911af817c9e6788acf08d06a
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.temp }}/toolcache
+          OLLAMA_BASE_URL: https://ollama.com/v1
+          STAND_REPORT: ${{ runner.temp }}/stand-report/stand.json
+          STAND_BELEGT: ${{ needs.report.outputs.belegt }}
+          STAND_VORHABEN: ${{ inputs.vorhaben }}
+          STAND_REPO: ${{ github.workspace }}
+          STAND_STANDARDS: ${{ runner.temp }}/standards
+          STAND_STANDARDS_SHA: ${{ inputs.standards-sha }}
+        with:
+          agent: stand_agent.agent:agent
+          pip-install: ${{ inputs.agent-paket }}
+          isolate-agent: false
+          python-version: '3.13'
+          pax-version: '0.78.0'
+          model: ${{ inputs.wahl-modell }}
+          prompt: Waehle den naechsten Schritt nach deinen Anweisungen und fuehre ihn aus.
+
+      - name: Key aus der Job-Umgebung entfernen
+        if: always()
+        shell: bash
+        run: echo "OLLAMA_API_KEY=" >> "$GITHUB_ENV"
+
+      # Das Ergebnis des Modells ist nicht vertrauenswuerdig: nur ueber env, jede Angabe wird gegen ein Muster geprueft.
+      - name: Ergebnis pruefen
+        id: auswerten
+        shell: bash
+        env:
+          ERGEBNIS: ${{ steps.pax.outputs.result }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PYEOF'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          PLAN = re.compile(r"docs/superpowers/plans/[A-Za-z0-9][A-Za-z0-9._-]*\.md")
+          SPEC = re.compile(r"docs/superpowers/specs/[A-Za-z0-9][A-Za-z0-9._-]*\.md")
+
+          def fehler(text: str) -> None:
+              print("::error title=Auswahl::" + re.sub(r"[\r\n]", " ", text))
+              sys.exit(1)
+
+          try:
+              ergebnis = json.loads(os.environ["ERGEBNIS"])
+          except json.JSONDecodeError:
+              fehler("Das Ergebnis des Agenten ist kein JSON")
+          if not isinstance(ergebnis, dict):
+              fehler("Das Ergebnis des Agenten ist kein Objekt")
+          aktion, item, plan = ergebnis.get("aktion"), ergebnis.get("item"), ergebnis.get("plan_pfad")
+          begruendung = re.sub(r"\s+", " ", str(ergebnis.get("begruendung", ""))).strip()[:800]
+          if aktion not in {"planen", "bauen", "keine"}:
+              fehler("aktion ist weder planen noch bauen noch keine")
+
+          def regulaer(pfad: str) -> bool:
+              p = Path(pfad)
+              return p.is_file() and not any(q.is_symlink() for q in [p, *p.parents] if q != Path("."))
+
+          if aktion == "planen":
+              if not (isinstance(item, str) and SPEC.fullmatch(item) and regulaer(item)):
+                  fehler("item ist keine vorhandene Spec")
+              if not (isinstance(plan, str) and PLAN.fullmatch(plan) and regulaer(plan)):
+                  fehler("plan_pfad ist keine vorhandene Plan-Datei")
+              wahl_text = f"planen: Plan `{plan}` zur Spec `{item}`"
+          elif aktion == "bauen":
+              if not (isinstance(item, str) and PLAN.fullmatch(item) and regulaer(item) and plan == item):
+                  fehler("item ist kein vorhandener Plan")
+              wahl_text = f"bauen: Plan `{item}`"
+          else:
+              item = plan = None
+              wahl_text = "keine"
+
+          # Der Plan ist neu und wird ueber ein Artifact an den Veroeffentlichen-Job gegeben.
+          if aktion == "planen":
+              ziel = Path(os.environ["RUNNER_TEMP"]) / "wahl"
+              ziel.mkdir(parents=True, exist_ok=True)
+              (ziel / Path(plan).name).write_bytes(Path(plan).read_bytes())
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as ausgabe:
+              ausgabe.write(f"wahl={aktion}\nitem={item or ''}\nplan_pfad={plan or ''}\n")
+          zitat = begruendung.replace("<", "&lt;").replace(">", "&gt;")
+          zeilen = ["## Auswahl", "", f"Aktion: **{wahl_text}**", "", f"Begruendung: {zitat}"]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as ziel:
+              ziel.write("\n".join(zeilen) + "\n")
+          print(f"Auswahl: {aktion} {item or ''}")
+          PYEOF
+
+      - name: Plan als Artifact
+        if: ${{ steps.auswerten.outputs.wahl == 'planen' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/wahl
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Probe, nichts unter HOME oder im Toolcache des Images geaendert
+        if: always()
+        shell: bash
+        env:
+          STAMP: ${{ steps.toolcache.outputs.stamp }}
+        run: |
+          if [ -n "$STAMP" ] && [ -e "$STAMP" ]; then
+            geaendert="$(find "$HOME" /opt/hostedtoolcache -xdev -newer "$STAMP" 2>/dev/null | head -20 || true)"
+            if [ -n "$geaendert" ]; then echo "::warning::Schreibzugriffe ausserhalb von RUNNER_TEMP:"; echo "$geaendert"; else echo "ok: nichts unter HOME oder /opt/hostedtoolcache geaendert"; fi
+          fi
+
+  bau:
+    needs: [report, waehle]
+    if: ${{ needs.waehle.outputs.wahl == 'bauen' }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      patch_ok: ${{ steps.ergebnis.outputs.ok }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.report.outputs.sha }}
+          persist-credentials: false
+
+      - name: Standards laden
+        shell: bash
+        env:
+          STANDARDS_SHA: ${{ inputs.standards-sha }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          [[ "$STANDARDS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::standards-sha muss eine volle SHA sein"; exit 1; }
+          ziel="$RUNNER_TEMP/standards"
+          git init -q "$ziel"
+          git -C "$ziel" fetch -q --depth 1 https://github.com/astrojones/standards.git "$STANDARDS_SHA"
+          git -C "$ziel" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          [ "$(git -C "$ziel" rev-parse HEAD)" = "$STANDARDS_SHA" ]
+
+      # Eingaben pruefen und Agent, Modell, Credential, Prompt festlegen (alles ueber env, nie in den Skripttext).
+      - name: Bauagent festlegen
+        id: agent
+        shell: bash
+        env:
+          BAUAGENT: ${{ inputs.bauagent }}
+          MODELL: ${{ inputs.modell }}
+          AGENT_URL: ${{ inputs.agent-url }}
+          AGENT_SHA256: ${{ inputs.agent-sha256 }}
+          PLAN: ${{ needs.waehle.outputs.plan_pfad }}
+        run: |
+          set -euo pipefail
+          case "$BAUAGENT" in
+            claude) name=CLAUDE_CODE_OAUTH_TOKEN; vorgabe=sonnet ;;
+            opencode) name=OLLAMA_API_KEY; vorgabe=deepseek-v4.1-flash ;;
+            *) echo "::error::bauagent muss claude oder opencode sein"; exit 1 ;;
+          esac
+          modell="${MODELL:-$vorgabe}"
+          [[ "$modell" =~ ^[A-Za-z0-9._:/-]+$ ]] || { echo "::error::modell: unzulaessige Zeichen"; exit 1; }
+          [[ "$PLAN" =~ ^docs/superpowers/plans/[A-Za-z0-9][A-Za-z0-9._-]*\.md$ ]] || { echo "::error::kein gueltiger Plan-Pfad"; exit 1; }
+          test -f "$PLAN" && ! test -L "$PLAN"
+          url=""
+          if [ -n "$AGENT_URL" ]; then
+            [[ "$AGENT_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::agent-url verlangt agent-sha256"; exit 1; }
+            case "$AGENT_URL" in
+              https://*) url="$AGENT_URL" ;;
+              file:*)
+                rel="${AGENT_URL#file:}"
+                [[ "$rel" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ && "$rel" != *..* ]] || { echo "::error::agent-url: ungueltiger Pfad"; exit 1; }
+                test -f "$GITHUB_WORKSPACE/$rel" && ! test -L "$GITHUB_WORKSPACE/$rel"
+                url="file://$GITHUB_WORKSPACE/$rel" ;;
+              *) echo "::error::agent-url: nur https oder file:"; exit 1 ;;
+            esac
+          fi
+          cat > "$RUNNER_TEMP/prompt.md" <<PROMPT
+          Setze den freigegebenen Plan ${PLAN} dieses Repos vollstaendig um. Lies zuerst den Plan und die Spec, auf die
+          er verweist. Folge den Engineering-Regeln im Verzeichnis ../standards (nur lesen). Aendere keine Dokumente
+          unter docs/superpowers (Koepfe, Status) und nichts unter .github. Arbeite nur in diesem Verzeichnis. Das Gate
+          des Plans muss danach bestehen.
+          PROMPT
+          {
+            echo "credential=$name"
+            echo "modell=$modell"
+            echo "url=$url"
+          } >> "$GITHUB_OUTPUT"
+
+      # Mit einem Stand-in (Tests) kein echtes Credential: es bekaeme einen fremden Prozess nur zu sehen.
+      - uses: ekd-akd/.github/actions/sops-env@main
+        if: ${{ inputs.agent-url == '' }}
+        with:
+          datei: ${{ inputs.sops-datei }}
+          namen: ${{ steps.agent.outputs.credential }}
+
+      - name: Platzhalter-Credential fuer das Stand-in
+        if: ${{ inputs.agent-url != '' }}
+        shell: bash
+        env:
+          NAME: ${{ steps.agent.outputs.credential }}
+        run: echo "${NAME}=stand-in-kein-geheimnis" >> "$GITHUB_ENV"
+
+      - name: Bau als nobody
+        id: sandbox
+        uses: ekd-akd/.github/actions/agent-sandbox@main
+        with:
+          agent: ${{ inputs.bauagent }}
+          agent-url: ${{ steps.agent.outputs.url }}
+          agent-sha256: ${{ inputs.agent-sha256 }}
+          prompt-file: ${{ runner.temp }}/prompt.md
+          model: ${{ steps.agent.outputs.modell }}
+          credential-name: ${{ steps.agent.outputs.credential }}
+          gate-command: ${{ inputs.gate-befehl }}
+          standards-path: ${{ runner.temp }}/standards
+
+      - name: Credential aus der Job-Umgebung entfernen
+        if: always()
+        shell: bash
+        env:
+          NAME: ${{ steps.agent.outputs.credential }}
+        run: |
+          [ -z "$NAME" ] || echo "${NAME}=" >> "$GITHUB_ENV"
+
+      # Ein rotes Gate macht den Schritt der Action nicht rot: hier wird es zum Fehler des Jobs, mit Grund im Summary.
+      - name: Ergebnis des Baus pruefen
+        id: ergebnis
+        shell: bash
+        env:
+          PATCH: ${{ steps.sandbox.outputs.patch }}
+          GATE: ${{ steps.sandbox.outputs.gate }}
+          EXIT_CODE: ${{ steps.sandbox.outputs.exit-code }}
+          PLAN: ${{ needs.waehle.outputs.plan_pfad }}
+        run: |
+          set -euo pipefail
+          grund=""
+          if [ "$EXIT_CODE" != 0 ]; then grund="Der Agent endete mit Exit-Code ${EXIT_CODE:-?}."
+          elif [ "$GATE" != passed ]; then grund="Das Gate ist rot (Befehl: der Eingabe gate-befehl); es entsteht kein PR."
+          elif [ -z "$PATCH" ] || [ ! -s "$PATCH" ]; then grund="Der Agent hat nichts geaendert (leerer Patch)."
+          fi
+          if [ -n "$grund" ]; then
+            printf '## Bau fehlgeschlagen\n\nPlan %s: %s\n\nKein Branch, kein PR.\n' "$PLAN" "$grund" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Bau::${grund}"
+            exit 1
+          fi
+          {
+            printf '## Bau\n\nPlan %s: Gate bestanden, Patch %s Bytes, geaenderte Dateien:\n\n' "$PLAN" "$(wc -c < "$PATCH")"
+            grep '^diff --git ' "$PATCH" | head -50 | sed 's/^diff --git a\/\(.*\) b\/.*$/- \1/' || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Patch als Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bau-patch
+          path: ${{ steps.sandbox.outputs.patch }}
+          if-no-files-found: error
+          retention-days: 3
+
+  veroeffentlichen:
+    needs: [report, waehle, bau]
+    # bau ist bei `planen` uebersprungen; ohne !cancelled() waere dieser Job es auch.
+    if: >-
+      ${{ !cancelled() && needs.waehle.result == 'success'
+      && (needs.waehle.outputs.wahl == 'planen'
+      || (needs.waehle.outputs.wahl == 'bauen' && needs.bau.result == 'success')) }}
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      aktion: ${{ steps.publish.outputs.aktion }}
+      pr_url: ${{ steps.publish.outputs.pr-url }}
+    steps:
+      - uses: ekd-akd/.github/actions/python-toolcache@main
+        with:
+          mit-venv: "false"
+
+      # Im Wurzelverzeichnis des Workspace: stand-publish ruft git dort auf.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.report.outputs.sha }}
+          persist-credentials: false
+
+      - name: Plan holen
+        if: ${{ needs.waehle.outputs.wahl == 'planen' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plan
+          path: ${{ runner.temp }}/wahl
+
+      - name: Patch holen
+        if: ${{ needs.waehle.outputs.wahl == 'bauen' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bau-patch
+          path: ${{ runner.temp }}/bau-patch
+
+      # Plan: der Patch entsteht hier aus der Plan-Datei des Agenten (neue Datei, Praefix a/ b/), nicht aus dem Modell.
+      - name: Patch bestimmen
+        id: patch
+        shell: bash
+        env:
+          WAHL: ${{ needs.waehle.outputs.wahl }}
+          ITEM: ${{ needs.waehle.outputs.item }}
+          PLAN: ${{ needs.waehle.outputs.plan_pfad }}
+        run: |
+          set -euo pipefail
+          if [ "$WAHL" = bauen ]; then
+            { echo "patch=$RUNNER_TEMP/bau-patch/patch.diff"; echo "art=bau"; echo "dokument=$ITEM"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$PLAN" =~ ^docs/superpowers/plans/[A-Za-z0-9][A-Za-z0-9._-]*\.md$ ]] || { echo "::error::kein gueltiger Plan-Pfad"; exit 1; }
+          [[ "$ITEM" =~ ^docs/superpowers/specs/[A-Za-z0-9][A-Za-z0-9._-]*\.md$ ]] || { echo "::error::kein gueltiger Spec-Pfad"; exit 1; }
+          quelle="$RUNNER_TEMP/wahl/$(basename "$PLAN")"
+          test -f "$quelle" && ! test -L "$quelle"
+          if [ -e "$PLAN" ]; then echo "::error::$PLAN besteht schon im Repo; ein Plan wird nie ueberschrieben"; exit 1; fi
+          mkdir -p "$(dirname "$PLAN")"
+          cp -- "$quelle" "$PLAN"
+          patch="$RUNNER_TEMP/plan.patch"
+          git add -N -- "$PLAN"
+          git -c diff.noprefix=false -c diff.mnemonicPrefix=false diff --binary --no-color --no-ext-diff --src-prefix=a/ --dst-prefix=b/ -- "$PLAN" > "$patch"
+          # Der Checkout muss unveraendert in stand-publish ankommen.
+          git reset -q -- "$PLAN"
+          rm -f -- "$PLAN"
+          test -z "$(git status --porcelain)"
+          { echo "patch=$patch"; echo "art=plan"; echo "dokument=$ITEM"; } >> "$GITHUB_OUTPUT"
+
+      - name: Veroeffentlichen
+        id: publish
+        uses: ekd-akd/.github/actions/stand-publish@main
+        with:
+          patch: ${{ steps.patch.outputs.patch }}
+          art: ${{ steps.patch.outputs.art }}
+          dokument: ${{ steps.patch.outputs.dokument }}
+          sops-datei: ${{ inputs.sops-datei }}
