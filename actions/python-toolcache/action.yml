@@ -5,8 +5,8 @@ description: >-
   has no build for that system, and the runner image must stay as it is. The action registers the system Python
   as a toolcache entry (a venv, because the system Python is externally managed) and exports the cache paths for
   all later steps of the job. It cannot set RUNNER_TOOL_CACHE: the runner does not let a job change it through
-  GITHUB_ENV. The step that calls setup-python (or an action that does) must carry
-  `env: RUNNER_TOOL_CACHE: ${{ runner.temp }}/toolcache` itself.
+  GITHUB_ENV. The step that calls setup-python (or an action that does) must carry the variable RUNNER_TOOL_CACHE,
+  set to the output `toolcache` of this action (the toolcache directory below the runner temp directory), in its own env.
 inputs:
   mit-venv:
     description: >-
