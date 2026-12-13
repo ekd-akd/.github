@@ -9,12 +9,13 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
 
 import sandbox
-from sandbox import Eingabe, SandboxFehler
+from sandbox import Eingabe, Pfade, SandboxFehler
 
 POISON = {
     "ANTHROPIC_API_KEY": "sk-poison-1",
@@ -197,7 +198,7 @@ GRUND_SCHLUESSEL = {"PATH", "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME
 def test_env_enthaelt_nur_modellcredential_und_pfad(tmp_path):
     for agent, name in (("claude", "CLAUDE_CODE_OAUTH_TOKEN"), ("opencode", "OLLAMA_API_KEY")):
         wert = sandbox.lies_credential(agent, name, POISON)
-        env = sandbox.baue_agent_env(agent, name, wert, tmp_path / "home", tmp_path / "bin", None)
+        env = sandbox.baue_agent_env(agent, name, wert, Pfade(basis=tmp_path))
         erlaubt = GRUND_SCHLUESSEL | {name}
         erlaubt |= {"CLAUDE_CONFIG_DIR", "DISABLE_AUTOUPDATER"} if agent == "claude" else set()
         erlaubt |= (
@@ -222,7 +223,7 @@ def test_anthropic_api_key_wird_nie_durchgereicht(tmp_path):
     # a credential of the other agent is refused as well
     with pytest.raises(SandboxFehler, match="Credential"):
         sandbox.lies_credential("claude", "OLLAMA_API_KEY", POISON)
-    env = sandbox.baue_agent_env("claude", "CLAUDE_CODE_OAUTH_TOKEN", "t", tmp_path, tmp_path, None)
+    env = sandbox.baue_agent_env("claude", "CLAUDE_CODE_OAUTH_TOKEN", "t", Pfade(basis=tmp_path))
     assert "ANTHROPIC_API_KEY" not in env
     assert "ANTHROPIC_BASE_URL" not in env
 
@@ -235,10 +236,10 @@ def test_credential_muss_gesetzt_und_einzeilig_sein():
 
 
 def test_claude_env_enthaelt_nur_oauth_token(tmp_path):
-    env = sandbox.baue_agent_env("claude", "CLAUDE_CODE_OAUTH_TOKEN", "tok", tmp_path / "h", tmp_path / "b", None)
+    env = sandbox.baue_agent_env("claude", "CLAUDE_CODE_OAUTH_TOKEN", "tok", Pfade(basis=tmp_path))
     geheim = {k for k in env if any(s in k for s in ("TOKEN", "KEY", "SECRET", "PASSWORD"))}
     assert geheim == {"CLAUDE_CODE_OAUTH_TOKEN"}
-    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "h" / ".claude")
+    assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "home" / ".claude")
     assert env["DISABLE_AUTOUPDATER"] == "1"
 
 
@@ -483,7 +484,7 @@ def _eingabe(tmp_path: Path, checkout: Path, **extra) -> Eingabe:
 def fake_agent(tmp_path, monkeypatch):
     """A claude stand-in served via file://; setpriv is replaced by a plain run (no root here)."""
     skript = tmp_path / "fake.sh"
-    skript.write_text("#!/bin/sh\necho neu > neu.txt\nexit ${FAKE_EXIT:-0}\n")
+    skript.write_text('#!/bin/sh\necho neu > neu.txt\necho spur > "$HOME/agent-spur"\nexit ${FAKE_EXIT:-0}\n')
     sha = _sha(skript.read_bytes())
 
     def ohne_setpriv(befehl, cwd, env, **_kw):
@@ -551,3 +552,37 @@ def test_pins_sind_vollstaendig_und_nicht_mit_eingabe_vermischt():
         sandbox.loese_pin("claude", "9.9.9", None, None)
     pin = sandbox.loese_pin("claude", "9.9.9", "a" * 64, None)
     assert "9.9.9" in pin.url
+
+
+def test_lauf_gate_sieht_das_home_des_agenten_nicht_mehr(tmp_path, checkout, fake_agent):
+    url, sha = fake_agent
+    eingabe = _eingabe(
+        tmp_path,
+        checkout,
+        agent_url=url,
+        agent_sha256=sha,
+        agent_version="test",
+        gate_befehl='test -d "$HOME" && test ! -e "$HOME/agent-spur"',
+    )
+    ergebnis = sandbox.fuehre_lauf(eingabe, {"CLAUDE_CODE_OAUTH_TOKEN": "t"})
+    assert ergebnis.gate == "passed"
+    assert not (tmp_path / "agent" / "home" / "agent-spur").exists()
+
+
+def test_eingabe_kennt_nur_die_beiden_modellcredentials(tmp_path):
+    with pytest.raises(ValueError, match="credential_name"):
+        _eingabe(tmp_path, tmp_path, credential_name="ANTHROPIC_API_KEY")
+
+
+def test_fuehre_aus_beendet_kinder_die_den_agenten_ueberleben(tmp_path):
+    marker = tmp_path / "kind-lebt-noch"
+    skript = f"(sleep 1; touch {marker}) >/dev/null 2>&1 & exit 0"
+    code = sandbox._fuehre_aus(["sh", "-c", skript], tmp_path, {"PATH": "/usr/bin:/bin"}, 10)
+    assert code == 0
+    time.sleep(1.6)
+    assert not marker.exists()
+
+
+def test_fuehre_aus_meldet_zeitueberschreitung_und_beendet_die_gruppe(tmp_path):
+    code = sandbox._fuehre_aus(["sleep", "30"], tmp_path, {"PATH": "/usr/bin:/bin"}, 1)
+    assert code == sandbox.ZEITLIMIT_EXIT_CODE

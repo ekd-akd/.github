@@ -13,6 +13,7 @@ able to make root execute anything of its choosing afterwards. Hence:
   taken into the patch.
 """
 
+import contextlib
 import hashlib
 import io
 import json
@@ -20,7 +21,7 @@ import os
 import re
 import shutil
 import signal
-import subprocess  # noqa: S404 - only fixed argv lists, never a shell
+import subprocess  # ruff: ignore[suspicious-subprocess-import] - only fixed argv lists, never a shell
 import sys
 import tarfile
 import urllib.parse
@@ -51,6 +52,7 @@ OPENCODE_URL = "https://github.com/anomalyco/opencode/releases/download/v{versio
 
 AgentName = Literal["claude", "opencode"]
 GateStatus = Literal["passed", "failed"]
+CredentialName = Literal["CLAUDE_CODE_OAUTH_TOKEN", "OLLAMA_API_KEY"]
 
 # Each agent gets exactly one credential. ANTHROPIC_API_KEY is not on the list: with it the CLI would bill
 # pay-as-you-go instead of the subscription.
@@ -81,7 +83,7 @@ class Eingabe(BaseModel):
     agent: AgentName
     prompt_datei: Path
     modell: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,100}$")
-    credential_name: str
+    credential_name: CredentialName
     gate_befehl: str = Field(min_length=1)
     workspace: Path
     arbeitsverzeichnis: Path
@@ -91,6 +93,35 @@ class Eingabe(BaseModel):
     standards_pfad: Path | None = None
     max_turns: int = Field(default=60, ge=1, le=500)
     zeitlimit_s: int | None = Field(default=None, ge=1)
+
+
+class Pfade(BaseModel):
+    """Layout of one run below `basis`. `standards` is set only when read-only standards are provided."""
+
+    model_config = ConfigDict(frozen=True)
+
+    basis: Path
+    standards: Path | None = None
+
+    @property
+    def repo(self) -> Path:
+        """The agent's working copy."""
+        return self.basis / "repo"
+
+    @property
+    def home(self) -> Path:
+        """HOME and caches of the unprivileged user, outside the repository."""
+        return self.basis / "home"
+
+    @property
+    def bin(self) -> Path:
+        """Root-owned directory with the verified agent binary."""
+        return self.basis / "bin"
+
+    @property
+    def patch(self) -> Path:
+        """Where the patch is written."""
+        return self.basis / "out" / "patch.diff"
 
 
 class Ergebnis(BaseModel):
@@ -214,16 +245,14 @@ def _grund_env(home: Path, bin_dir: Path) -> dict[str, str]:
     }
 
 
-def baue_agent_env(
-    agent: AgentName, credential_name: str, credential: str, home: Path, bin_dir: Path, standards: Path | None
-) -> dict[str, str]:
+def baue_agent_env(agent: AgentName, credential_name: str, credential: str, pfade: Pfade) -> dict[str, str]:
     """Environment of the agent process: paths, its own credential and fixed switches. Nothing inherited."""
-    env = _grund_env(home, bin_dir)
+    env = _grund_env(pfade.home, pfade.bin)
     if agent == "claude":
-        env["CLAUDE_CONFIG_DIR"] = str(home / ".claude")
+        env["CLAUDE_CONFIG_DIR"] = str(pfade.home / ".claude")
         env["DISABLE_AUTOUPDATER"] = "1"
     else:
-        env["OPENCODE_CONFIG_CONTENT"] = opencode_konfiguration(standards)
+        env["OPENCODE_CONFIG_CONTENT"] = opencode_konfiguration(pfade.standards)
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
         env["OPENCODE_DISABLE_PROJECT_CONFIG"] = "1"
     env[credential_name] = credential
@@ -329,11 +358,14 @@ def _fuehre_aus(argv: list[str], cwd: Path, env: dict[str, str], zeitlimit: int 
         argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True
     )
     try:
-        return prozess.wait(timeout=zeitlimit)
+        code = prozess.wait(timeout=zeitlimit)
     except subprocess.TimeoutExpired:
+        code = ZEITLIMIT_EXIT_CODE
+    # Children that outlive the agent would keep its environment (the credential) readable in /proc.
+    with contextlib.suppress(ProcessLookupError):
         os.killpg(prozess.pid, signal.SIGKILL)
-        prozess.wait()
-        return ZEITLIMIT_EXIT_CODE
+    prozess.wait()
+    return code
 
 
 def baue_nobody_befehl(befehl: Sequence[str]) -> list[str]:
@@ -509,6 +541,23 @@ def _lege_standards_daneben(quelle: Path, ziel: Path) -> None:
     ziel.chmod(0o755)
 
 
+def _beende_prozesse_von(uid: int) -> None:
+    """Kill every process of `uid` (daemonised children escape the process group). Root only, else a no-op."""
+    if os.geteuid() != 0:
+        return
+    for eintrag in Path("/proc").iterdir():
+        if not eintrag.name.isdigit():
+            continue
+        try:
+            zeilen = (eintrag / "status").read_text().splitlines()
+        except OSError:
+            continue
+        reell = next((z.split()[1] for z in zeilen if z.startswith("Uid:")), "")
+        if reell == str(uid):
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(eintrag.name), signal.SIGKILL)
+
+
 def _agent_befehl(eingabe: Eingabe, binary: Path, prompt: str, standards: Path | None) -> list[str]:
     if eingabe.agent == "claude":
         return claude_befehl(binary, eingabe.modell, prompt, eingabe.max_turns, standards)
@@ -529,30 +578,37 @@ def fuehre_lauf(eingabe: Eingabe, quelle_env: Mapping[str, str]) -> Ergebnis:
     if basis.exists():
         msg = f"Arbeitsverzeichnis {basis} existiert bereits"
         raise SandboxFehler(msg)
-    bin_dir, home, repo = basis / "bin", basis / "home", basis / "repo"
+    pfade = Pfade(basis=basis, standards=basis / "standards" if eingabe.standards_pfad else None)
     basis.mkdir(parents=True, mode=0o755)
     basis.chmod(0o755)
 
     # Verified binary first: on a checksum mismatch nothing has been copied and nothing has run.
-    binary = lade_agent(pin.url, pin.sha256, bin_dir / eingabe.agent, pin.archiv_datei)
+    binary = lade_agent(pin.url, pin.sha256, pfade.bin / eingabe.agent, pin.archiv_datei)
     print(f"agent: {eingabe.agent}, {pin.url} (SHA256 {pin.sha256[:12]}... geprueft)")
-    kopiere(eingabe.workspace, repo, uid)
-    _lege_home_an(home, uid)
-    standards: Path | None = None
-    if eingabe.standards_pfad is not None:
-        standards = basis / "standards"
-        _lege_standards_daneben(eingabe.standards_pfad, standards)
+    kopiere(eingabe.workspace, pfade.repo, uid)
+    _lege_home_an(pfade.home, uid)
+    if eingabe.standards_pfad is not None and pfade.standards is not None:
+        _lege_standards_daneben(eingabe.standards_pfad, pfade.standards)
 
-    befehl = _agent_befehl(eingabe, binary, prompt, standards)
-    env = baue_agent_env(eingabe.agent, eingabe.credential_name, credential, home, bin_dir, standards)
-    exit_code = starte_als_nobody(befehl, repo, env, zeitlimit=eingabe.zeitlimit_s)
+    befehl = _agent_befehl(eingabe, binary, prompt, pfade.standards)
+    env = baue_agent_env(eingabe.agent, eingabe.credential_name, credential, pfade)
+    exit_code = starte_als_nobody(befehl, pfade.repo, env, zeitlimit=eingabe.zeitlimit_s)
+    if uid is not None:
+        _beende_prozesse_von(uid)
     if exit_code != 0:
         return Ergebnis(patch=None, gate="failed", exit_code=exit_code)
 
-    patch = hole_patch(repo, basis / "out" / "patch.diff")
+    patch = hole_patch(pfade.repo, pfade.patch)
+    # The gate runs code the agent wrote: it must not find the agent's home (session files, caches) again.
+    shutil.rmtree(pfade.home)
+    _lege_home_an(pfade.home, uid)
     uv = shutil.which("uv")
-    gate_env = baue_gate_env(home, Path(uv).parent if uv else bin_dir)
-    gate_code = starte_als_nobody(["bash", "-c", eingabe.gate_befehl], repo, gate_env, zeitlimit=eingabe.zeitlimit_s)
+    gate_env = baue_gate_env(pfade.home, Path(uv).parent if uv else pfade.bin)
+    gate_code = starte_als_nobody(
+        ["bash", "-c", eingabe.gate_befehl], pfade.repo, gate_env, zeitlimit=eingabe.zeitlimit_s
+    )
+    if uid is not None:
+        _beende_prozesse_von(uid)
     return Ergebnis(patch=patch, gate="passed" if gate_code == 0 else "failed", exit_code=0)
 
 
