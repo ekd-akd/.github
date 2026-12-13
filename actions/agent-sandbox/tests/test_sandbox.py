@@ -245,7 +245,7 @@ def test_claude_env_enthaelt_nur_oauth_token(tmp_path):
 
 def test_gate_env_hat_kein_credential_und_caches_im_home(tmp_path):
     env = sandbox.baue_gate_env(tmp_path / "home", tmp_path / "bin")
-    assert not any(s in k for k in env for s in ("TOKEN", "KEY", "SECRET"))
+    assert not any(s in k for k in env if not k.startswith("GIT_CONFIG_KEY") for s in ("TOKEN", "KEY", "SECRET"))
     assert env["HOME"] == str(tmp_path / "home")
     assert env["UV_CACHE_DIR"].startswith(str(tmp_path / "home"))
     assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
