@@ -112,6 +112,17 @@ def test_app_key_mit_umgebenden_anfuehrungszeichen_wie_sops_sie_liefert() -> Non
     assert v.normalisiere_app_key(f"'{PEM}'\n") == PEM_EINZEILIG
 
 
+def test_app_key_pem_ohne_jeden_zeilenumbruch_wird_neu_umbrochen() -> None:
+    # So lag der Schluessel in secrets/stand.enc.env: Kopf, Koerper und Fuss ohne Trennzeichen in einer Zeile.
+    koerper = "QUJD" * 40
+    zusammen = f"-----BEGIN RSA PRIVATE KEY-----{koerper}-----END RSA PRIVATE KEY-----"
+    ergebnis = v.normalisiere_app_key(zusammen).split("\\n")
+    assert ergebnis[0] == "-----BEGIN RSA PRIVATE KEY-----"
+    assert ergebnis[-1] == "-----END RSA PRIVATE KEY-----"
+    assert all(len(zeile) <= 64 for zeile in ergebnis[1:-1])
+    assert "".join(ergebnis[1:-1]) == koerper
+
+
 def test_app_key_base64_rueckfall() -> None:
     kodiert = base64.b64encode((PEM + "\n").encode()).decode()
     assert v.normalisiere_app_key(kodiert) == PEM_EINZEILIG
