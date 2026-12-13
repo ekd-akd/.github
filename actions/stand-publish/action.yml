@@ -1,0 +1,210 @@
+name: Stand-Veroeffentlichung
+description: >-
+  Prueft einen Patch (Pfade, Symlinks, Binaerdateien, Koepfe von Specs und Plaenen, Groesse), legt den Branch
+  stand/plan-<spec> bzw. stand/bau-<plan> an, wendet den Patch an und oeffnet den PR mit dem Token einer
+  GitHub-App (PRs mit dem GITHUB_TOKEN loesen keine Workflows aus). Laeuft ohne Agent und ohne GitHub-Secrets:
+  App-ID und Schluessel kommen sops-verschluesselt aus dem Repo und werden als root mit dem Box-Schluessel
+  entschluesselt. Voraussetzung: Checkout des Standardbranchs mit persist-credentials false, unveraendert.
+inputs:
+  patch:
+    description: Pfad der Patch-Datei (git diff --binary aus dem Bau- oder Plan-Schritt), relativ zum Checkout oder absolut.
+    required: true
+  art:
+    description: "plan: Patch ist der Plan zu einer Spec; bau: Patch ist die Umsetzung eines Plans."
+    required: true
+  dokument:
+    description: >-
+      Repo-relativer Pfad der Spec (art plan) oder des Plans (art bau), z. B. docs/superpowers/plans/<name>.md.
+      Daraus entsteht der Branch.
+    required: true
+  sops-datei:
+    description: sops-verschluesselte dotenv-Datei mit STAND_APP_ID und STAND_APP_KEY, relativ zum Checkout.
+    required: false
+    default: secrets/stand.enc.env
+  age-key-datei:
+    description: age-Schluessel der Box, mit dem sops entschluesselt (nur als root lesbar).
+    required: false
+    default: /etc/nuklaut/age.key
+  base:
+    description: Basisbranch des PR; der Checkout muss auf dessen Stand stehen.
+    required: false
+    default: ${{ github.event.repository.default_branch }}
+outputs:
+  aktion:
+    description: "veroeffentlicht (PR geoeffnet) oder belegt (Branch oder offener PR bestand schon; nichts getan, Exit 0)."
+    value: ${{ steps.pr.outputs.aktion || steps.belegt.outputs.aktion }}
+  pr-url:
+    description: URL des geoeffneten PR (leer bei belegt).
+    value: ${{ steps.pr.outputs.pr-url }}
+  branch:
+    description: Name des Branches nach der Namensregel.
+    value: ${{ steps.eingaben.outputs.branch }}
+runs:
+  using: composite
+  steps:
+    # Eingaben nie in run: einsetzen, immer ueber env: (sonst Skript-Einschleusung).
+    - name: Eingaben pruefen
+      id: eingaben
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        STAND_ART: ${{ inputs.art }}
+        STAND_DOKUMENT: ${{ inputs.dokument }}
+        STAND_SOPS_DATEI: ${{ inputs.sops-datei }}
+      run: |
+        set -euo pipefail
+        for werkzeug in git gh uv base64; do
+          command -v "$werkzeug" >/dev/null || { echo "::error::$werkzeug fehlt auf dem Runner"; exit 1; }
+        done
+        bash "$ACTION_PATH/py.sh" eingaben
+
+    # Vor jedem Zugriff auf Geheimnisse: ein abgelehnter Patch kostet keinen Schluessel.
+    - name: Patch pruefen
+      id: pruefen
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        STAND_PATCH: ${{ inputs.patch }}
+      run: bash "$ACTION_PATH/py.sh" pruefen --patch "$STAND_PATCH" --quelle eingereicht
+
+    - name: sops laden (gepinnt, SHA256 vor chmod)
+      id: sops
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        SOPS_VERSION: v3.13.3
+        SOPS_SHA256: e5bec3346a873ae91d871550f3e698c1aad962aff462a080e40f25fde17fef6b
+      run: bash "$ACTION_PATH/py.sh" lade-sops
+
+    # Nur STAND_APP_ID und STAND_APP_KEY werden entschluesselt. Die Werte werden maskiert, bevor sie irgendwohin
+    # geschrieben werden, und nie ausgegeben. $GITHUB_ENV ist der einzige Weg in die Eingaben der Token-Aktion.
+    - name: App-Zugang entschluesseln und maskieren
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        SOPS_BIN: ${{ steps.sops.outputs.sops }}
+        STAND_SOPS_DATEI: ${{ inputs.sops-datei }}
+        STAND_AGE_KEY_DATEI: ${{ inputs.age-key-datei }}
+      run: bash "$ACTION_PATH/py.sh" zugang
+
+    # Rechte auf das Noetige beschraenkt: nur dieses Repository, nur Inhalte und PRs (kein workflows, damit selbst
+    # ein Fehler der Patch-Pruefung keine Workflow-Datei pushen kann). Metadaten lesen ist immer dabei.
+    # app-id ist in v3 als veraltet markiert (client-id waere die Alternative), gespeichert ist die App-ID.
+    - name: App-Token erzeugen
+      id: app
+      uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+      with:
+        app-id: ${{ env.STAND_APP_ID }}
+        private-key: ${{ env.STAND_APP_KEY }}
+        owner: ${{ github.repository_owner }}
+        repositories: ${{ github.event.repository.name }}
+        permission-contents: write
+        permission-pull-requests: write
+
+    # Der Schluessel bleibt sonst bis Jobende in der Umgebung aller weiteren Schritte.
+    - name: App-Schluessel aus der Job-Umgebung entfernen
+      if: always()
+      shell: bash
+      run: |
+        {
+          echo "STAND_APP_KEY="
+          echo "STAND_APP_ID="
+        } >> "$GITHUB_ENV"
+
+    # Belegt: Branch existiert oder ein PR ist offen. Fehler der API sind Fehler des Laufs, weder frei noch belegt.
+    - name: Belegt-Pruefung
+      id: belegt
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        GH_REPO: ${{ github.repository }}
+        GH_PROMPT_DISABLED: "1"
+        BRANCH: ${{ steps.eingaben.outputs.branch }}
+      run: |
+        set -euo pipefail
+        # shellcheck source=git-auth.sh
+        source "$ACTION_PATH/git-auth.sh"
+        rc=0
+        git_auth ls-remote --exit-code --heads origin "refs/heads/${BRANCH}" >/dev/null || rc=$?
+        case "$rc" in
+          0) vorhanden=true ;;
+          2) vorhanden=false ;;
+          *) echo "::error::git ls-remote fehlgeschlagen (Exit ${rc})"; exit 1 ;;
+        esac
+        offen="$(gh pr list --head "$BRANCH" --state open --json number --jq 'length')"
+        bash "$ACTION_PATH/py.sh" belegt --branch-vorhanden "$vorhanden" --offene-prs "$offen"
+
+    # git apply --check zuerst, alles lokal. Danach wird der Patch, den git aus dem Ergebnis selbst erzeugt, noch
+    # einmal geprueft: Was git wirklich geaendert hat, zaehlt, auch wenn der eingereichte Patch anders gelesen wurde.
+    # Bricht hier etwas ab, liegt noch nichts auf dem Remote.
+    - name: Branch anlegen, Patch anwenden, Ergebnis pruefen, committen
+      id: anwenden
+      if: steps.belegt.outputs.belegt != 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        GH_REPO: ${{ github.repository }}
+        BRANCH: ${{ steps.eingaben.outputs.branch }}
+        TITEL: ${{ steps.eingaben.outputs.titel }}
+        STAND_PATCH: ${{ inputs.patch }}
+        STAND_DOKUMENT: ${{ inputs.dokument }}
+        APP_SLUG: ${{ steps.app.outputs.app-slug }}
+      run: |
+        set -euo pipefail
+        if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+          echo "::error::Der Checkout hat Aenderungen an verfolgten Dateien; der Patch wuerde mit ihnen vermischt"
+          exit 1
+        fi
+        patch="$(realpath -- "$STAND_PATCH")"
+        ergebnis="${RUNNER_TEMP}/stand-publish/ergebnis.patch"
+        bot_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
+        git checkout -b "$BRANCH"
+        git apply --check --index -- "$patch"
+        git apply --index -- "$patch"
+        git -c core.quotepath=true -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.renames=true \
+          diff --cached --binary --no-color --no-ext-diff --no-textconv -M > "$ergebnis"
+        bash "$ACTION_PATH/py.sh" pruefen --patch "$ergebnis" --quelle "von git nach dem Anwenden erzeugt"
+        git -c core.hooksPath=/dev/null -c commit.gpgsign=false \
+          -c user.name="${APP_SLUG}[bot]" -c user.email="${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com" \
+          commit -m "$TITEL" -m "Quelle: ${STAND_DOKUMENT}"
+
+    # Schlaegt das Oeffnen des PR fehl, wird der Branch wieder entfernt: sonst waere das Vorhaben fuer immer belegt.
+    - name: Pushen und PR oeffnen
+      id: pr
+      if: steps.belegt.outputs.belegt != 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        GH_TOKEN: ${{ steps.app.outputs.token }}
+        GH_REPO: ${{ github.repository }}
+        GH_PROMPT_DISABLED: "1"
+        BRANCH: ${{ steps.eingaben.outputs.branch }}
+        TITEL: ${{ steps.eingaben.outputs.titel }}
+        BASE: ${{ inputs.base }}
+        STAND_ART: ${{ inputs.art }}
+        STAND_DOKUMENT: ${{ inputs.dokument }}
+      run: |
+        set -euo pipefail
+        # shellcheck source=git-auth.sh
+        source "$ACTION_PATH/git-auth.sh"
+        text="${RUNNER_TEMP}/stand-publish/pr-text.md"
+        bash "$ACTION_PATH/py.sh" pr-text --datei "$text"
+        git_auth push origin "refs/heads/${BRANCH}:refs/heads/${BRANCH}"
+        if ! url="$(gh pr create --base "$BASE" --head "$BRANCH" --title "$TITEL" --body-file "$text")"; then
+          echo "::error::PR konnte nicht geoeffnet werden; der Branch ${BRANCH} wird wieder entfernt"
+          git_auth push origin --delete "$BRANCH" \
+            || echo "::error::Branch ${BRANCH} konnte nicht entfernt werden: von Hand loeschen, sonst gilt das Vorhaben als belegt"
+          exit 1
+        fi
+        url="${url##*$'\n'}"
+        if ! [[ "$url" =~ ^https://[^/]+/[^/]+/[^/]+/pull/[0-9]+$ ]]; then
+          echo "::error::Unerwartete Ausgabe von gh pr create"
+          exit 1
+        fi
+        {
+          echo "pr-url=${url}"
+          echo "aktion=veroeffentlicht"
+        } >> "$GITHUB_OUTPUT"
+        printf '## Stand-Veroeffentlichung\n\nPR geoeffnet: %s\n' "$url" >> "$GITHUB_STEP_SUMMARY"
