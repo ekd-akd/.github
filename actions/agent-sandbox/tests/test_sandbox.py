@@ -274,7 +274,7 @@ def test_claude_befehl_hat_tools_ohne_bash_und_nie_auto_modus(tmp_path):
     assert befehl[befehl.index("--max-turns") + 1] == "40"
     # allow rules are bound to the working directory, none grants a tool for every path
     erlaubt = befehl[befehl.index("--allowedTools") + 1].split(",")
-    assert erlaubt == ["Read(./**)", "Glob(./**)", "Grep(./**)", "Edit(./**)", "Write(./**)"]
+    assert erlaubt == ["Read(./**)", "Glob(./**)", "Grep(./**)", "Edit(./**)"]
     # the prompt is the last argument, after the end-of-options marker
     assert befehl[-2:] == ["--", "Baue es"]
     assert befehl[befehl.index("--model") + 1] == "claude-haiku-5-5"
@@ -292,7 +292,7 @@ def test_claude_befehl_gibt_standards_nur_lesend_frei(tmp_path):
 def test_opencode_befehl_nutzt_privaten_server_und_ollama_modell(tmp_path):
     befehl = sandbox.opencode_befehl(tmp_path / "opencode", "deepseek-v4.1-flash", "Baue es")
     assert befehl[:3] == [str(tmp_path / "opencode"), "run", "--standalone"]
-    assert befehl[befehl.index("--model") + 1] == "ollama/deepseek-v4.1-flash"
+    assert befehl[befehl.index("--model") + 1] == "ollama-cloud/deepseek-v4.1-flash"
     assert "--auto" not in befehl
     assert befehl[-2:] == ["--", "Baue es"]
 
@@ -323,10 +323,8 @@ def test_opencode_konfiguration_verweigert_alles_ausser_lesen_und_editieren(tmp_
     assert _entscheide(regeln, "read", f"{standards}/python/x.md") == "allow"
     assert _entscheide(regeln, "edit", f"{standards}/python/x.md") == "deny"
     # the key travels in the environment, never in the configuration
-    assert konfig["providers"]["ollama"]["settings"] == {
-        "baseURL": "https://ollama.com/v1",
-        "apiKey": "{env:OLLAMA_API_KEY}",
-    }
+    assert "apiKey" not in json.dumps(konfig)
+    assert "providers" not in konfig
 
 
 def test_opencode_konfiguration_ohne_standards_hat_keine_ausnahme():

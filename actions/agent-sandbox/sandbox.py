@@ -34,7 +34,6 @@ from pydantic import BaseModel, ConfigDict, Field
 NOBODY = 65534
 SETPRIV_PRAEFIX = ("setpriv", "--reuid=65534", "--regid=65534", "--clear-groups", "--no-new-privs", "--")
 SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
-OLLAMA_BASE_URL = "https://ollama.com/v1"
 MAX_DOWNLOAD_BYTES = 1 << 30
 ZEITLIMIT_EXIT_CODE = 124
 
@@ -256,9 +255,9 @@ def claude_befehl(binary: Path, modell: str, prompt: str, max_turns: int, standa
 
     `--tools` is what removes Bash; `--allowedTools` alone would not. `--setting-sources ""` plus the missing
     `.claude/` in the copy keep the checkout's settings out; `--bare` is not an option because it never reads
-    the OAuth token. `Edit` rules cover Write as well (the CLI rejects a separate Write deny rule).
+    the OAuth token. `Edit` rules cover Write as well (the CLI warns about separate Write rules).
     """
-    erlaubt = ["Read(./**)", "Glob(./**)", "Grep(./**)", "Edit(./**)", "Write(./**)"]
+    erlaubt = ["Read(./**)", "Glob(./**)", "Grep(./**)", "Edit(./**)"]
     zusatz: list[str] = []
     if standards is not None:
         # `//` marks an absolute path in permission rules.
@@ -291,10 +290,10 @@ def claude_befehl(binary: Path, modell: str, prompt: str, max_turns: int, standa
 
 
 def opencode_konfiguration(standards: Path | None) -> str:
-    """Opencode config as JSON: Ollama Cloud, everything denied except read/glob/grep/edit in the project.
+    """Opencode config as JSON: everything denied except read/glob/grep/edit in the project.
 
     The last matching rule wins. No rule may be `ask`: a headless run would wait for an answer forever.
-    The API key is referenced by name and travels in the environment.
+    The API key is not part of it; the built-in `ollama-cloud` provider reads it from the environment.
     """
     regeln = [
         Regel(action="*", resource="*", effect="deny"),
@@ -310,7 +309,8 @@ def opencode_konfiguration(standards: Path | None) -> str:
         ]
     konfig = {
         "$schema": "https://opencode.ai/config.json",
-        "providers": {"ollama": {"settings": {"baseURL": OLLAMA_BASE_URL, "apiKey": "{env:OLLAMA_API_KEY}"}}},
+        # Ollama Cloud is a built-in provider that reads OLLAMA_API_KEY itself; the local-Ollama probe is useless here.
+        "plugins": ["-opencode.provider.ollama"],
         "permissions": [r.model_dump() for r in regeln],
     }
     return json.dumps(konfig, separators=(",", ":"))
@@ -318,7 +318,7 @@ def opencode_konfiguration(standards: Path | None) -> str:
 
 def opencode_befehl(binary: Path, modell: str, prompt: str) -> list[str]:
     """`opencode run` on a private server: the background service would outlive the step with the key in it."""
-    return [str(binary), "run", "--standalone", "--model", f"ollama/{modell}", "--", prompt]
+    return [str(binary), "run", "--standalone", "--model", f"ollama-cloud/{modell}", "--", prompt]
 
 
 # --- process ----------------------------------------------------------------
