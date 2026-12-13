@@ -248,6 +248,7 @@ def test_gate_env_hat_kein_credential_und_caches_im_home(tmp_path):
     assert not any(s in k for k in env for s in ("TOKEN", "KEY", "SECRET"))
     assert env["HOME"] == str(tmp_path / "home")
     assert env["UV_CACHE_DIR"].startswith(str(tmp_path / "home"))
+    assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
     assert env["UV_PROJECT_ENVIRONMENT"].startswith(str(tmp_path / "home"))
 
 

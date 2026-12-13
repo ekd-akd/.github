@@ -271,6 +271,10 @@ def baue_gate_env(home: Path, werkzeug_dir: Path) -> dict[str, str]:
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHONPYCACHEPREFIX": str(home / ".cache" / "pycache"),
             "CI": "true",
+            # The copy's .git belongs to root on purpose; without this, git in the gate refuses it as unsafe.
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "safe.directory",
+            "GIT_CONFIG_VALUE_0": "*",
         }
     )
     return env
