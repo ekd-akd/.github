@@ -806,3 +806,123 @@ def test_eingabe_aus_env_liest_den_vorbereitungsbefehl(tmp_path):
     assert sandbox.eingabe_aus_env(basis).vorbereitung_befehl is None
     assert sandbox.eingabe_aus_env({**basis, "SANDBOX_PREPARE_COMMAND": "  "}).vorbereitung_befehl is None
     assert sandbox.eingabe_aus_env({**basis, "SANDBOX_PREPARE_COMMAND": "uv sync"}).vorbereitung_befehl == "uv sync"
+
+
+def _lauf_mit_format(tmp_path, checkout, fake_agent, befehl, quelle=None, **extra):
+    url, sha = fake_agent
+    eingabe = _eingabe(
+        tmp_path, checkout, agent_url=url, agent_sha256=sha, agent_version="test", format_befehl=befehl, **extra
+    )
+    return sandbox.fuehre_lauf(eingabe, quelle or {"CLAUDE_CODE_OAUTH_TOKEN": "t"})
+
+
+def test_lauf_format_ergebnis_steht_im_patch_und_das_gate_sieht_es(tmp_path, checkout, fake_agent):
+    ergebnis = _lauf_mit_format(
+        tmp_path, checkout, fake_agent, "echo formatiert > neu.txt", gate_befehl="grep -q formatiert neu.txt"
+    )
+    assert ergebnis.gate == "passed"
+    patch = ergebnis.patch.read_text()
+    assert "+formatiert" in patch
+    assert "+neu\n" not in patch
+
+
+def test_lauf_format_laeuft_nach_dem_agenten_und_vor_dem_gate(tmp_path, checkout, fake_agent):
+    # the agent's file is there (agent ran), the gate sees the marker the format command left (format ran before it)
+    ergebnis = _lauf_mit_format(
+        tmp_path,
+        checkout,
+        fake_agent,
+        'test "$(cat neu.txt)" = neu && echo reihenfolge > marke.txt',
+        gate_befehl="test -f marke.txt",
+    )
+    assert ergebnis.gate == "passed"
+    assert "diff --git a/marke.txt b/marke.txt" in ergebnis.patch.read_text()
+
+
+def test_lauf_format_bekommt_weder_credential_noch_git_token_noch_die_spur_des_agenten(tmp_path, checkout, fake_agent):
+    befehl = (
+        'test -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" && test -z "${GITHUB_TOKEN:-}"'
+        ' && test "$GIT_CONFIG_KEY_0" = safe.directory && test ! -e "$HOME/agent-spur" && test "$CI" = true'
+    )
+    quelle = {"CLAUDE_CODE_OAUTH_TOKEN": "t", "GITHUB_TOKEN": "ghs_poison", **GIT_UMLEITUNG}
+    ergebnis = _lauf_mit_format(tmp_path, checkout, fake_agent, befehl, quelle=quelle)
+    assert ergebnis.gate == "passed"
+
+
+def test_lauf_format_ist_offline_mit_vorbereitung(tmp_path, checkout, fake_agent):
+    befehl = 'test "$UV_OFFLINE" = 1 && test "$COREPACK_ENABLE_NETWORK" = 0 && test -f "$HOME/venv/marke"'
+    vorbereitung = 'mkdir -p "$SANDBOX_HOME/venv" "$SANDBOX_TOOLS/bin" && echo ok > "$SANDBOX_HOME/venv/marke"'
+    ergebnis = _lauf_mit_format(tmp_path, checkout, fake_agent, befehl, vorbereitung_befehl=vorbereitung)
+    assert ergebnis.gate == "passed"
+
+
+def test_lauf_format_mit_fehler_bricht_ohne_patch_ab(tmp_path, checkout, fake_agent):
+    with pytest.raises(SandboxFehler, match="Formatierung endete mit Exit-Code 5"):
+        _lauf_mit_format(tmp_path, checkout, fake_agent, "echo halb > neu.txt; exit 5")
+    assert not (tmp_path / "agent" / "out" / "patch.diff").exists()
+
+
+def test_lauf_format_fehler_wird_von_main_als_exit_2_ohne_patch_gemeldet(tmp_path, checkout, fake_agent, capsys):
+    url, sha = fake_agent
+    ausgabe = tmp_path / "ausgabe.txt"
+    env = {
+        "SANDBOX_AGENT": "claude",
+        "SANDBOX_AGENT_URL": url,
+        "SANDBOX_AGENT_SHA256": sha,
+        "SANDBOX_AGENT_VERSION": "test",
+        "SANDBOX_PROMPT_FILE": str(tmp_path / "prompt.md"),
+        "SANDBOX_MODEL": "claude-haiku-5-5",
+        "SANDBOX_CREDENTIAL_NAME": "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_OAUTH_TOKEN": "t",
+        "SANDBOX_GATE_COMMAND": "true",
+        "SANDBOX_FORMAT_COMMAND": "exit 9",
+        "SANDBOX_WORKSPACE": str(checkout),
+        "SANDBOX_WORK_DIR": str(tmp_path / "agent"),
+        "GITHUB_OUTPUT": str(ausgabe),
+    }
+    (tmp_path / "prompt.md").write_text("Mach etwas")
+    assert sandbox.main(env) == 2
+    assert "Formatierung endete mit Exit-Code 9" in capsys.readouterr().out
+    assert "patch=\ngate=failed\nexit-code=2\n" in ausgabe.read_text()
+
+
+def test_lauf_ohne_format_befehl_bleibt_unveraendert(tmp_path, checkout, fake_agent):
+    ergebnis = _lauf_mit_format(tmp_path, checkout, fake_agent, None)
+    assert ergebnis.gate == "passed"
+    assert "+neu\n" in ergebnis.patch.read_text()
+
+
+def test_lauf_format_wird_bei_agentenfehler_nicht_ausgefuehrt(tmp_path, checkout, monkeypatch):
+    skript = tmp_path / "fake.sh"
+    skript.write_text("#!/bin/sh\nexit 3\n")
+    monkeypatch.setattr(
+        sandbox, "starte_als_nobody", lambda b, c, e, **_kw: subprocess.run(b, cwd=c, env=e, check=False).returncode
+    )
+    eingabe = _eingabe(
+        tmp_path,
+        checkout,
+        agent_url=skript.as_uri(),
+        agent_sha256=_sha(skript.read_bytes()),
+        agent_version="t",
+        format_befehl="echo x > formatiert.txt",
+    )
+    ergebnis = sandbox.fuehre_lauf(eingabe, {"CLAUDE_CODE_OAUTH_TOKEN": "t"})
+    assert ergebnis.exit_code == 3
+    assert ergebnis.patch is None
+    assert not (tmp_path / "agent" / "repo" / "formatiert.txt").exists()
+
+
+def test_eingabe_aus_env_liest_den_format_befehl(tmp_path):
+    basis = {
+        "SANDBOX_AGENT": "claude",
+        "SANDBOX_PROMPT_FILE": str(tmp_path / "p.md"),
+        "SANDBOX_MODEL": "claude-haiku-5-5",
+        "SANDBOX_CREDENTIAL_NAME": "CLAUDE_CODE_OAUTH_TOKEN",
+        "SANDBOX_GATE_COMMAND": "true",
+        "SANDBOX_WORKSPACE": str(tmp_path),
+    }
+    assert sandbox.eingabe_aus_env(basis).format_befehl is None
+    assert sandbox.eingabe_aus_env({**basis, "SANDBOX_FORMAT_COMMAND": " "}).format_befehl is None
+    assert sandbox.eingabe_aus_env({**basis, "SANDBOX_FORMAT_COMMAND": "biome format --write ."}).format_befehl == (
+        "biome format --write ."
+    )

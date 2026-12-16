@@ -72,6 +72,15 @@ on:
         type: string
         required: false
         default: ""
+      format-befehl:
+        description: >-
+          Optional: Formatierung nach dem Agenten und vor dem Patch (agent-sandbox, format-command), als nobody, offline,
+          mit der Umgebung des Gates. Der Agent hat keine Shell und kann keinen Formatierer laufen lassen; ohne diesen
+          Schritt scheitert das Gate an reinen Formatfehlern. Was der Befehl aendert, steht im Patch und wird wie jede
+          Aenderung geprueft. Exit != 0 laesst den Bau ohne Patch scheitern.
+        type: string
+        required: false
+        default: ""
       agent-paket:
         description: "Quelle des Auswahl-Agenten (pip/uv): Pfad oder git+https-URL von tools/stand-agent in bartixcloud/workflows."
         type: string
@@ -533,6 +542,7 @@ jobs:
           credential-name: ${{ steps.agent.outputs.credential }}
           gate-command: ${{ inputs.gate-befehl }}
           prepare-command: ${{ inputs.prepare-befehl }}
+          format-command: ${{ inputs.format-befehl }}
           standards-path: ${{ runner.temp }}/standards
 
       - name: Credential aus der Job-Umgebung entfernen

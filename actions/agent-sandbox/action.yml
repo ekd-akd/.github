@@ -6,7 +6,8 @@ description: >-
   runs on the result, also as nobody. The patch is taken by root against a separate git directory, so nothing the
   agent writes to the copy's .git can run with root rights. An optional preparation (input prepare-command) lets
   root install the dependencies of the gate before the agent exists, so that agent and gate need neither a token nor
-  the network. Needs a self-hosted Linux runner with setpriv, git and uv; run it after a checkout with
+  the network. An optional format step (input format-command) formats what the agent changed before the patch is
+  taken, since the agent has no shell. Needs a self-hosted Linux runner with setpriv, git and uv; run it after a checkout with
   persist-credentials set to false.
 inputs:
   agent:
@@ -52,6 +53,15 @@ inputs:
       without naming the value), and agent and gate run offline. Empty: no preparation.
     required: false
     default: ""
+  format-command:
+    description: >-
+      Optional. A shell command that runs as nobody in the changed copy after the agent and before the patch is taken,
+      with the environment of the gate (no credential, prepared tools, offline). The agent has no shell and cannot run a
+      formatter; this step does it so that the gate and the CI of the pull request find formatted files. What the
+      command changes is part of the patch and is checked like any other change. A non-zero exit code fails the step
+      without a patch. Empty: no formatting.
+    required: false
+    default: ""
   work-dir:
     description: "Directory for the copy, the agent binary, the sandbox home and the patch. Must not exist yet. Default: agent-sandbox below the runner temp directory."
     required: false
@@ -94,6 +104,7 @@ runs:
         SANDBOX_CREDENTIAL_NAME: ${{ inputs.credential-name }}
         SANDBOX_GATE_COMMAND: ${{ inputs.gate-command }}
         SANDBOX_PREPARE_COMMAND: ${{ inputs.prepare-command }}
+        SANDBOX_FORMAT_COMMAND: ${{ inputs.format-command }}
         SANDBOX_WORK_DIR: ${{ inputs.work-dir }}
         SANDBOX_STANDARDS: ${{ inputs.standards-path }}
         SANDBOX_MAX_TURNS: ${{ inputs.max-turns }}
