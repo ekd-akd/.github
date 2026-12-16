@@ -4,8 +4,10 @@ description: >-
   the changes as a patch. The agent gets its model credential and nothing else: no GitHub token, no Docker socket,
   no host keys. The agent binary is pinned by version and SHA256 and verified before it runs. A gate command then
   runs on the result, also as nobody. The patch is taken by root against a separate git directory, so nothing the
-  agent writes to the copy's .git can run with root rights. Needs a self-hosted Linux runner with setpriv, git and
-  uv; run it after a checkout with persist-credentials set to false.
+  agent writes to the copy's .git can run with root rights. An optional preparation (input prepare-command) lets
+  root install the dependencies of the gate before the agent exists, so that agent and gate need neither a token nor
+  the network. Needs a self-hosted Linux runner with setpriv, git and uv; run it after a checkout with
+  persist-credentials set to false.
 inputs:
   agent:
     description: "claude (claude -p, subscription token) or opencode (opencode run, Ollama Cloud)"
@@ -40,6 +42,16 @@ inputs:
   gate-command:
     description: "Shell command that runs in the changed copy as nobody after the agent; exit code 0 means passed."
     required: true
+  prepare-command:
+    description: >-
+      Optional. A shell command that runs once as root in the unchanged copy before the agent, with the network and
+      the git URL rewrite of the job (read token for private repositories), but without the model credential. It
+      installs what the gate needs: below the variable SANDBOX_HOME (the home of nobody) the uv venv, the uv cache
+      and the pnpm store, below SANDBOX_TOOLS (put on the PATH, bin directory) tools such as node. Afterwards the
+      copy must be unchanged (ignored files aside), no token may be in any file (the action scans for it and fails
+      without naming the value), and agent and gate run offline. Empty: no preparation.
+    required: false
+    default: ""
   work-dir:
     description: "Directory for the copy, the agent binary, the sandbox home and the patch. Must not exist yet. Default: agent-sandbox below the runner temp directory."
     required: false
@@ -81,6 +93,7 @@ runs:
         SANDBOX_MODEL: ${{ inputs.model }}
         SANDBOX_CREDENTIAL_NAME: ${{ inputs.credential-name }}
         SANDBOX_GATE_COMMAND: ${{ inputs.gate-command }}
+        SANDBOX_PREPARE_COMMAND: ${{ inputs.prepare-command }}
         SANDBOX_WORK_DIR: ${{ inputs.work-dir }}
         SANDBOX_STANDARDS: ${{ inputs.standards-path }}
         SANDBOX_MAX_TURNS: ${{ inputs.max-turns }}
