@@ -26,7 +26,10 @@ inputs:
     required: false
     default: /etc/nuklaut/age.key
   base:
-    description: Basisbranch des PR; der Checkout muss auf dessen Stand stehen.
+    description: >-
+      Basisbranch des PR. Der Branch wird auf dessen aktuellem, frisch geholtem Stand angelegt, nicht auf dem
+      Stand des Checkouts: Der Lauf kann lange gedauert haben, und ein Branch auf altem Stand traegt aeltere
+      Fassungen von Dateien, die inzwischen geaendert wurden (bei Workflow-Dateien lehnt GitHub den Push der App ab).
     required: false
     default: ${{ github.event.repository.default_branch }}
 outputs:
@@ -136,6 +139,11 @@ runs:
         offen="$(gh pr list --head "$BRANCH" --state open --json number --jq 'length')"
         bash "$ACTION_PATH/py.sh" belegt --branch-vorhanden "$vorhanden" --offene-prs "$offen"
 
+    # Der Branch setzt auf dem aktuellen Stand der Basis auf (frisch geholt), nicht auf dem des Checkouts. Lief die
+    # Basis waehrend des Laufs weiter, truege ein Branch auf dem alten Stand aeltere Fassungen der dort geaenderten
+    # Dateien; bei einer Workflow-Datei lehnt GitHub den Push einer App ohne workflows-Recht dann ab. Der Patch ist
+    # gegen den alten Stand entstanden: passt er nicht mehr, bricht der Schritt ab (nichts auf dem Remote, die Datei
+    # bleibt als Artefakt des Laufs).
     # git apply --check zuerst, alles lokal. Danach wird der Patch, den git aus dem Ergebnis selbst erzeugt, noch
     # einmal geprueft: Was git wirklich geaendert hat, zaehlt, auch wenn der eingereichte Patch anders gelesen wurde.
     # Bricht hier etwas ab, liegt noch nichts auf dem Remote.
@@ -148,6 +156,7 @@ runs:
         GH_TOKEN: ${{ steps.app.outputs.token }}
         GH_REPO: ${{ github.repository }}
         BRANCH: ${{ steps.eingaben.outputs.branch }}
+        BASE: ${{ inputs.base }}
         TITEL: ${{ steps.eingaben.outputs.titel }}
         STAND_PATCH: ${{ inputs.patch }}
         STAND_ART: ${{ inputs.art }}
@@ -155,6 +164,8 @@ runs:
         APP_SLUG: ${{ steps.app.outputs.app-slug }}
       run: |
         set -euo pipefail
+        # shellcheck source=git-auth.sh
+        source "$ACTION_PATH/git-auth.sh"
         if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
           echo "::error::Der Checkout hat Aenderungen an verfolgten Dateien; der Patch wuerde mit ihnen vermischt"
           exit 1
@@ -162,8 +173,13 @@ runs:
         patch="$(realpath -- "$STAND_PATCH")"
         ergebnis="${RUNNER_TEMP}/stand-publish/ergebnis.patch"
         bot_id="$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)"
-        git checkout -b "$BRANCH"
-        git apply --check --index -- "$patch"
+        git_auth fetch --no-tags --quiet origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+        git checkout --no-track -b "$BRANCH" "refs/remotes/origin/${BASE}"
+        if ! meldung="$(git apply --check --index -- "$patch" 2>&1)"; then
+          printf '%s\n' "$meldung"
+          echo "::error::Der Patch passt nicht auf den aktuellen Stand von ${BASE} (er ist gegen einen aelteren entstanden); nichts wurde gepusht. Lauf wiederholen."
+          exit 1
+        fi
         git apply --index -- "$patch"
         git -c core.quotepath=true -c diff.noprefix=false -c diff.mnemonicPrefix=false -c diff.renames=true \
           diff --cached --binary --no-color --no-ext-diff --no-textconv -M > "$ergebnis"
@@ -194,6 +210,13 @@ runs:
         source "$ACTION_PATH/git-auth.sh"
         text="${RUNNER_TEMP}/stand-publish/pr-text.md"
         bash "$ACTION_PATH/py.sh" pr-text --datei "$text"
+        # Zwischen dem Anlegen des Branches und dem Push ist die Basis vielleicht erneut weitergelaufen: dann ist der
+        # Branch wieder auf einem alten Stand. Nicht pushen, statt eine veraltete Fassung hochzuladen.
+        git_auth fetch --no-tags --quiet origin "+refs/heads/${BASE}:refs/remotes/origin/${BASE}"
+        if [ "$(git rev-parse "${BRANCH}^")" != "$(git rev-parse "refs/remotes/origin/${BASE}")" ]; then
+          echo "::error::${BASE} hat sich seit dem Anlegen des Branches veraendert; nichts wurde gepusht. Lauf wiederholen."
+          exit 1
+        fi
         git_auth push origin "refs/heads/${BRANCH}:refs/heads/${BRANCH}"
         if ! url="$(gh pr create --base "$BASE" --head "$BRANCH" --title "$TITEL" --body-file "$text")"; then
           echo "::error::PR konnte nicht geoeffnet werden; der Branch ${BRANCH} wird wieder entfernt"

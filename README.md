@@ -38,7 +38,11 @@ are part of the patch and are checked by `stand-publish` like any other; a non-z
 
 `actions/stand-publish/` checks a patch (paths, symlinks, binaries, document headers, size), creates `stand/plan-<spec>` or
 `stand/bau-<plan>`, applies the patch and opens the PR with the token of a GitHub App (PRs opened with `GITHUB_TOKEN`
-start no workflows). No agent, no GitHub secrets. Unit tests: `uv run --project actions/stand-publish pytest actions/stand-publish/tests`.
+start no workflows). No agent, no GitHub secrets. The branch is created on the freshly fetched tip of the base branch, not on the
+checked-out commit: if the base moved during the run (for example a workflow file changed), a branch on the old commit would
+carry the old version of that file and GitHub refuses the App's push without the `workflows` permission. A patch that no longer
+applies to the current base fails the step before anything is pushed (the patch stays an artifact of the run), and so does a base
+that moved again between creating the branch and pushing it. Unit tests: `uv run --project actions/stand-publish pytest actions/stand-publish/tests`.
 
 `actions/python-toolcache/` and `actions/sops-env/` are small helpers of the stand workflow: the first keeps Python caches
 and a toolcache entry below the runner temp directory (setup-python has no build for Debian 13), the second decrypts values
