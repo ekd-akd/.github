@@ -57,6 +57,21 @@ on:
         type: string
         required: false
         default: "uv sync && uv run ruff check && uv run ruff format --check && uv run ty check && uv run pytest"
+      private-deps:
+        description: >-
+          Der Bau bekommt als root das Lese-Token fuer die privaten ekd-akd-Repos, nur fuer prepare-befehl
+          (Aktion private-deps). Agent und Gate sehen es nie; eine Kanarienprobe der Aktion agent-sandbox prueft das.
+        type: boolean
+        required: false
+        default: false
+      prepare-befehl:
+        description: >-
+          Optional: Vorbereitung des Gates als root vor dem Agenten (agent-sandbox, prepare-command). Legt venv, Caches,
+          Node und pnpm-Store unter SANDBOX_HOME und SANDBOX_TOOLS ab, danach laufen Agent und Gate offline. Gate-Befehl
+          dann mit --offline bzw. --frozen schreiben.
+        type: string
+        required: false
+        default: ""
       agent-paket:
         description: "Quelle des Auswahl-Agenten (pip/uv): Pfad oder git+https-URL von tools/stand-agent in bartixcloud/workflows."
         type: string
@@ -498,6 +513,16 @@ jobs:
           NAME: ${{ steps.agent.outputs.credential }}
         run: echo "${NAME}=stand-in-kein-geheimnis" >> "$GITHUB_ENV"
 
+      # Lese-Token fuer private Repos: GIT_CONFIG_* nur in der Job-Umgebung, nur fuer die Vorbereitung als root. Der
+      # Bauagent und das Gate laufen mit eigener, leerer Umgebung (agent-sandbox) und sehen es nie.
+      - uses: ekd-akd/.github/actions/private-deps@fd21b5e2abaf9b983c82a3b6a5005f46f7f33605
+        if: ${{ inputs.private-deps }}
+        with:
+          only-if-needed: "false"
+          fail-if-missing: "true"
+
+      # prepare-command gibt es erst ab dem Stand dieses PR; der gepinnte Stand von agent-sandbox kennt die Eingabe
+      # noch nicht (Warnung "Unexpected input"). Nach dem Merge den Pin dieser Datei anheben.
       - name: Bau als nobody
         id: sandbox
         uses: ekd-akd/.github/actions/agent-sandbox@fd21b5e2abaf9b983c82a3b6a5005f46f7f33605
@@ -509,6 +534,7 @@ jobs:
           model: ${{ steps.agent.outputs.modell }}
           credential-name: ${{ steps.agent.outputs.credential }}
           gate-command: ${{ inputs.gate-befehl }}
+          prepare-command: ${{ inputs.prepare-befehl }}
           standards-path: ${{ runner.temp }}/standards
 
       - name: Credential aus der Job-Umgebung entfernen
@@ -518,6 +544,11 @@ jobs:
           NAME: ${{ steps.agent.outputs.credential }}
         run: |
           [ -z "$NAME" ] || echo "${NAME}=" >> "$GITHUB_ENV"
+
+      - name: Git-Umleitung aus der Job-Umgebung entfernen
+        if: ${{ always() && inputs.private-deps }}
+        shell: bash
+        run: echo "GIT_CONFIG_COUNT=0" >> "$GITHUB_ENV"
 
       # Ein rotes Gate macht den Schritt der Action nicht rot: hier wird es zum Fehler des Jobs, mit Grund im Summary.
       - name: Ergebnis des Baus pruefen

@@ -11,6 +11,16 @@ able to make root execute anything of its choosing afterwards. Hence:
   root-owned copy of `.git` (config, hooks and drivers of the agent's copy are irrelevant);
 * the agent's own configuration (`.claude/`, `.opencode/`, `opencode.json*`, `.mcp.json`) is neither copied in nor
   taken into the patch.
+
+Optional preparation (`vorbereitung_befehl`): private dependencies, Python and Node need a token and the network,
+which the agent and the gate must never have. So root runs the command once, on the unchanged copy, before the agent
+exists, with the git URL rewrite of the job (the read token) but without the model credential. It fills the sandbox
+home (venv, uv cache, pnpm store) and `$SANDBOX_TOOLS/bin` (node, shims). Afterwards the copy must be unchanged (ignored
+files aside), no file below home, copy or tools may contain a token (canary scan, paths only, never values), and
+everything below home belongs to `nobody`. Agent and gate then run offline with those paths. The command is repository
+code run as root with the read token: the same trust as the CI jobs on these runners, and it runs before any output
+of the agent exists. What it does not give: protection of the gate from the agent. The agent can change the venv and the
+caches, so a green gate is advice; the full CI on the resulting pull request decides.
 """
 
 import contextlib
@@ -60,6 +70,22 @@ CREDENTIAL_FUER: dict[AgentName, str] = {"claude": "CLAUDE_CODE_OAUTH_TOKEN", "o
 
 Laeufer = Callable[[list[str], Path, dict[str, str], int | None], int]
 
+# What the preparation leaves below the sandbox home for the gate (relative to home). Everything else in home is the
+# agent's (sessions, configuration, caches) and is removed before the gate runs.
+VORBEREITET = (
+    Path("venv"),
+    Path(".cache/uv"),
+    Path(".cache/corepack"),
+    Path(".cache/pnpm"),
+    Path(".local/share/uv"),
+    Path(".local/share/pnpm"),
+)
+GIT_CONFIG_NAME = re.compile(r"^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+)$")
+GIT_KEY_NAME = re.compile(r"^GIT_CONFIG_KEY_\d+$")
+UMLEITUNG_TOKEN = re.compile(r"x-access-token:([^@/\s]+)@")
+# Shorter values are no secrets and would only produce false positives in the canary scan.
+MIN_GEHEIMNIS_LAENGE = 8
+
 
 class SandboxFehler(Exception):  # ruff: ignore[exception-class-without-error-suffix] - domain name, not a generic error suffix
     """A precondition of the sandbox is violated; nothing has been run with the agent's rights."""
@@ -85,6 +111,7 @@ class Eingabe(BaseModel):
     modell: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,100}$")
     credential_name: CredentialName
     gate_befehl: str = Field(min_length=1)
+    vorbereitung_befehl: str | None = None
     workspace: Path
     arbeitsverzeichnis: Path
     agent_version: str | None = None
@@ -117,6 +144,11 @@ class Pfade(BaseModel):
     def bin(self) -> Path:
         """Root-owned directory with the verified agent binary."""
         return self.basis / "bin"
+
+    @property
+    def tools(self) -> Path:
+        """Root-owned directory the preparation fills with tools (`bin/` is put on the PATH of agent and gate)."""
+        return self.basis / "tools"
 
     @property
     def patch(self) -> Path:
@@ -245,9 +277,66 @@ def _grund_env(home: Path, bin_dir: Path) -> dict[str, str]:
     }
 
 
-def baue_agent_env(agent: AgentName, credential_name: str, credential: str, pfade: Pfade) -> dict[str, str]:
+def _vorbereitet_env(home: Path, tools: Path, env: dict[str, str]) -> None:
+    """Add what agent and gate need to use the prepared tools: offline, tools first on the PATH. No credential."""
+    env["PATH"] = f"{tools / 'bin'}:{env['PATH']}"
+    env.update(
+        {
+            "UV_OFFLINE": "1",
+            "UV_CACHE_DIR": str(home / ".cache" / "uv"),
+            "UV_PROJECT_ENVIRONMENT": str(home / "venv"),
+            "UV_PYTHON_DOWNLOADS": "never",
+            "COREPACK_HOME": str(home / ".cache" / "corepack"),
+            "COREPACK_ENABLE_NETWORK": "0",
+            "PNPM_HOME": str(home / ".local" / "share" / "pnpm"),
+        }
+    )
+
+
+def baue_vorbereitung_env(pfade: Pfade, quelle: Mapping[str, str]) -> dict[str, str]:
+    """Environment of the preparation (root): paths, network allowed, the job's git URL rewrite, no model credential.
+
+    The rewrite (GIT_CONFIG_*) is the only thing taken over from the job; it carries the read token for the private
+    repositories. Anything else of the job environment stays out, by name and by value.
+    """
+    uv = shutil.which("uv")
+    env = _grund_env(pfade.home, pfade.tools / "bin")
+    if uv:
+        env["PATH"] = f"{pfade.tools / 'bin'}:{Path(uv).parent}:{SYSTEM_PATH}"
+    env.update(
+        {
+            "UV_CACHE_DIR": str(pfade.home / ".cache" / "uv"),
+            "UV_PROJECT_ENVIRONMENT": str(pfade.home / "venv"),
+            "UV_PYTHON_DOWNLOADS": "automatic",
+            "COREPACK_HOME": str(pfade.home / ".cache" / "corepack"),
+            "PNPM_HOME": str(pfade.home / ".local" / "share" / "pnpm"),
+            "PIP_CACHE_DIR": str(pfade.home / ".cache" / "pip"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "CI": "true",
+            "GIT_TERMINAL_PROMPT": "0",
+            "SANDBOX_HOME": str(pfade.home),
+            "SANDBOX_TOOLS": str(pfade.tools),
+        }
+    )
+    env.update({name: wert for name, wert in quelle.items() if GIT_CONFIG_NAME.match(name)})
+    return env
+
+
+def git_tokens_aus_env(env: Mapping[str, str]) -> tuple[str, ...]:
+    """The read tokens hidden in the job's git URL rewrite (and the BuildKit export), for the canary scan."""
+    tokens = [t for name, wert in env.items() if GIT_KEY_NAME.match(name) for t in UMLEITUNG_TOKEN.findall(wert)]
+    if env.get("PRIVATE_DEPS_TOKEN"):
+        tokens.append(env["PRIVATE_DEPS_TOKEN"])
+    return tuple(dict.fromkeys(tokens))
+
+
+def baue_agent_env(
+    agent: AgentName, credential_name: str, credential: str, pfade: Pfade, *, vorbereitet: bool = False
+) -> dict[str, str]:
     """Environment of the agent process: paths, its own credential and fixed switches. Nothing inherited."""
     env = _grund_env(pfade.home, pfade.bin)
+    if vorbereitet:
+        _vorbereitet_env(pfade.home, pfade.tools, env)
     if agent == "claude":
         env["CLAUDE_CONFIG_DIR"] = str(pfade.home / ".claude")
         env["DISABLE_AUTOUPDATER"] = "1"
@@ -259,8 +348,11 @@ def baue_agent_env(agent: AgentName, credential_name: str, credential: str, pfad
     return env
 
 
-def baue_gate_env(home: Path, werkzeug_dir: Path) -> dict[str, str]:
-    """Environment of the gate: no credential at all, every cache below the sandbox home."""
+def baue_gate_env(home: Path, werkzeug_dir: Path, tools: Path | None = None) -> dict[str, str]:
+    """Environment of the gate: no credential at all, every cache below the sandbox home.
+
+    With `tools` (a preparation ran) the gate also gets the prepared tools and runs offline.
+    """
     env = _grund_env(home, werkzeug_dir)
     env.update(
         {
@@ -277,6 +369,8 @@ def baue_gate_env(home: Path, werkzeug_dir: Path) -> dict[str, str]:
             "GIT_CONFIG_VALUE_0": "*",
         }
     )
+    if tools is not None:
+        _vorbereitet_env(home, tools, env)
     return env
 
 
@@ -389,6 +483,13 @@ def starte_als_nobody(
 ) -> int:
     """Run `befehl` as uid/gid 65534 without groups or new privileges, with exactly `env`. Returns the exit code."""
     return laeufer(baue_nobody_befehl(befehl), cwd, env, zeitlimit)
+
+
+def starte_als_root(
+    befehl: list[str], cwd: Path, env: dict[str, str], zeitlimit: int | None = None, laeufer: Laeufer = _fuehre_aus
+) -> int:
+    """Run the preparation with the rights of this process (root on the runner) and exactly `env`."""
+    return laeufer(befehl, cwd, env, zeitlimit)
 
 
 # --- git (root side) --------------------------------------------------------
@@ -521,6 +622,103 @@ def hole_patch(kopie: Path, ausgabe: Path | None = None) -> Path:
     return ausgabe
 
 
+# --- preparation (root) -----------------------------------------------------
+
+
+def suche_geheimnisse(wurzeln: Sequence[Path], werte: Sequence[str]) -> list[Path]:
+    """Files below `wurzeln` that contain one of `werte` (binary files too). Returns paths, never the values.
+
+    The values go to grep on stdin, not into its argument list. Fails closed: an error of grep without a hit is an
+    error of the scan, not "nothing found".
+    """
+    muster = [wert for wert in werte if len(wert) >= MIN_GEHEIMNIS_LAENGE]
+    if not muster:
+        return []
+    grep = shutil.which("grep")
+    if grep is None:
+        msg = "grep fehlt"
+        raise SandboxFehler(msg)
+    lauf = subprocess.run(  # ruff: ignore[subprocess-without-shell-equals-true] - argv is built here, no shell
+        [grep, "-r", "-l", "-a", "-F", "-f", "/dev/stdin", "--", *map(str, wurzeln)],
+        input="\n".join(muster).encode() + b"\n",
+        capture_output=True,
+        check=False,
+    )
+    treffer = [Path(zeile) for zeile in lauf.stdout.decode("utf-8", "surrogateescape").splitlines() if zeile]
+    if lauf.returncode not in {0, 1} and not treffer:
+        msg = f"Suche nach Geheimnissen fehlgeschlagen (grep Exit-Code {lauf.returncode})"
+        raise SandboxFehler(msg)
+    return treffer
+
+
+def pruefe_klon_unveraendert(kopie: Path) -> None:
+    """The preparation may only create ignored files: tracked files unchanged, no new untracked ones."""
+    ausnahmen = [f":(exclude){name}" for name in AUSGESCHLOSSEN]
+    status = _git(
+        ["status", "--porcelain", "--untracked-files=all", "--", ".", *ausnahmen], vertrauter_gitdir(kopie), kopie
+    )
+    zeilen = status.decode("utf-8", "replace").splitlines()
+    if zeilen:
+        msg = f"Die Vorbereitung hat den Klon veraendert: {', '.join(z[3:] for z in zeilen[:5])}"
+        raise SandboxFehler(msg)
+
+
+def _setze_besitzer_ohne_git(kopie: Path, uid: int) -> None:
+    """Give the working tree to `uid` again after the preparation; `.git` stays root-owned."""
+    for eintrag in kopie.iterdir():
+        if eintrag.name == ".git":
+            continue
+        os.lchown(eintrag, uid, uid)
+        if eintrag.is_dir() and not eintrag.is_symlink():
+            _setze_besitzer(eintrag, uid)
+
+
+def _vorbereite(
+    eingabe: Eingabe, pfade: Pfade, quelle_env: Mapping[str, str], credential: str, uid: int | None
+) -> None:
+    """Run the preparation as root on the unchanged copy and verify what it left behind. Raises on any doubt."""
+    befehl = eingabe.vorbereitung_befehl
+    if befehl is None:
+        return
+    (pfade.tools / "bin").mkdir(parents=True, exist_ok=True)
+    for name in ("uv", "uvx"):
+        pfad = shutil.which(name)
+        if pfad and not (pfade.tools / "bin" / name).exists():
+            (pfade.tools / "bin" / name).symlink_to(pfad)
+    env = baue_vorbereitung_env(pfade, quelle_env)
+    code = starte_als_root(["bash", "-c", befehl], pfade.repo, env, eingabe.zeitlimit_s)
+    if code != 0:
+        msg = f"Vorbereitung endete mit Exit-Code {code}; der Agent wurde nicht gestartet"
+        raise SandboxFehler(msg)
+    pruefe_klon_unveraendert(pfade.repo)
+    treffer = suche_geheimnisse([pfade.home, pfade.repo, pfade.tools], [*git_tokens_aus_env(quelle_env), credential])
+    if treffer:
+        msg = "Geheimnis nach der Vorbereitung gefunden in: " + ", ".join(str(p) for p in treffer[:10])
+        raise SandboxFehler(msg)
+    if uid is not None:
+        _setze_besitzer(pfade.home, uid)
+        _setze_besitzer_ohne_git(pfade.repo, uid)
+
+
+def _leere_agent_home(home: Path) -> None:
+    """Remove everything of the agent from `home` but what the preparation put there (see VORBEREITET)."""
+
+    def bereinige(verzeichnis: Path, rel: Path) -> None:
+        for eintrag in verzeichnis.iterdir():
+            relativ = rel / eintrag.name
+            ist_verzeichnis = eintrag.is_dir() and not eintrag.is_symlink()
+            if relativ in VORBEREITET:
+                continue
+            if ist_verzeichnis and any(v.parts[: len(relativ.parts)] == relativ.parts for v in VORBEREITET):
+                bereinige(eintrag, relativ)
+            elif ist_verzeichnis:
+                shutil.rmtree(eintrag)
+            else:
+                eintrag.unlink()
+
+    bereinige(home, Path())
+
+
 # --- run --------------------------------------------------------------------
 
 
@@ -593,9 +791,11 @@ def fuehre_lauf(eingabe: Eingabe, quelle_env: Mapping[str, str]) -> Ergebnis:
     _lege_home_an(pfade.home, uid)
     if eingabe.standards_pfad is not None and pfade.standards is not None:
         _lege_standards_daneben(eingabe.standards_pfad, pfade.standards)
+    vorbereitet = eingabe.vorbereitung_befehl is not None
+    _vorbereite(eingabe, pfade, quelle_env, credential, uid)
 
+    env = baue_agent_env(eingabe.agent, eingabe.credential_name, credential, pfade, vorbereitet=vorbereitet)
     befehl = _agent_befehl(eingabe, binary, prompt, pfade.standards)
-    env = baue_agent_env(eingabe.agent, eingabe.credential_name, credential, pfade)
     exit_code = starte_als_nobody(befehl, pfade.repo, env, zeitlimit=eingabe.zeitlimit_s)
     if uid is not None:
         _beende_prozesse_von(uid)
@@ -603,17 +803,23 @@ def fuehre_lauf(eingabe: Eingabe, quelle_env: Mapping[str, str]) -> Ergebnis:
         return Ergebnis(patch=None, gate="failed", exit_code=exit_code)
 
     patch = hole_patch(pfade.repo, pfade.patch)
-    # The gate runs code the agent wrote: it must not find the agent's home (session files, caches) again.
-    shutil.rmtree(pfade.home)
+    return Ergebnis(patch=patch, gate=_fuehre_gate_aus(eingabe, pfade, uid, vorbereitet), exit_code=0)
+
+
+def _fuehre_gate_aus(eingabe: Eingabe, pfade: Pfade, uid: int | None, vorbereitet: bool) -> GateStatus:
+    """Run the gate as nobody on the result. It must not find the agent's home (sessions, caches) again."""
+    # With a preparation only what it left behind stays (venv, caches); the rest of the home is the agent's.
+    if vorbereitet:
+        _leere_agent_home(pfade.home)
+    else:
+        shutil.rmtree(pfade.home)
     _lege_home_an(pfade.home, uid)
     uv = shutil.which("uv")
-    gate_env = baue_gate_env(pfade.home, Path(uv).parent if uv else pfade.bin)
-    gate_code = starte_als_nobody(
-        ["bash", "-c", eingabe.gate_befehl], pfade.repo, gate_env, zeitlimit=eingabe.zeitlimit_s
-    )
+    env = baue_gate_env(pfade.home, Path(uv).parent if uv else pfade.bin, tools=pfade.tools if vorbereitet else None)
+    code = starte_als_nobody(["bash", "-c", eingabe.gate_befehl], pfade.repo, env, zeitlimit=eingabe.zeitlimit_s)
     if uid is not None:
         _beende_prozesse_von(uid)
-    return Ergebnis(patch=patch, gate="passed" if gate_code == 0 else "failed", exit_code=0)
+    return "passed" if code == 0 else "failed"
 
 
 # --- action entry point -----------------------------------------------------
@@ -639,6 +845,7 @@ def eingabe_aus_env(env: Mapping[str, str]) -> Eingabe:
             "modell": env.get("SANDBOX_MODEL", ""),
             "credential_name": env.get("SANDBOX_CREDENTIAL_NAME", ""),
             "gate_befehl": env.get("SANDBOX_GATE_COMMAND", ""),
+            "vorbereitung_befehl": _optional(env, "SANDBOX_PREPARE_COMMAND"),
             "workspace": env.get("SANDBOX_WORKSPACE") or env.get("GITHUB_WORKSPACE", ""),
             "arbeitsverzeichnis": env.get("SANDBOX_WORK_DIR") or f"{env.get('RUNNER_TEMP', '')}/agent-sandbox",
             "standards_pfad": standards,

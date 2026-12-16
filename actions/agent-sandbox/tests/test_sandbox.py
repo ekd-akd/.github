@@ -587,3 +587,222 @@ def test_fuehre_aus_beendet_kinder_die_den_agenten_ueberleben(tmp_path):
 def test_fuehre_aus_meldet_zeitueberschreitung_und_beendet_die_gruppe(tmp_path):
     code = sandbox._fuehre_aus(["sleep", "30"], tmp_path, {"PATH": "/usr/bin:/bin"}, 1)
     assert code == sandbox.ZEITLIMIT_EXIT_CODE
+
+
+# --- Vorbereitung als root --------------------------------------------------
+
+GIT_TOKEN = "ghs_geheim123"  # ruff: ignore[hardcoded-password-string] - Testwert
+GIT_UMLEITUNG = {
+    "GIT_CONFIG_COUNT": "1",
+    "GIT_CONFIG_KEY_0": f"url.https://x-access-token:{GIT_TOKEN}@github.com/ekd-akd/.insteadOf",
+    "GIT_CONFIG_VALUE_0": "https://github.com/ekd-akd/",
+}
+
+
+def test_vorbereitungs_env_hat_die_token_umleitung_aber_kein_modell_credential(tmp_path):
+    pfade = Pfade(basis=tmp_path)
+    env = sandbox.baue_vorbereitung_env(pfade, {**POISON, **GIT_UMLEITUNG})
+    for name, wert in GIT_UMLEITUNG.items():
+        assert env[name] == wert
+    for verboten in ("ANTHROPIC_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "OLLAMA_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        assert verboten not in env
+    for gift in POISON.values():
+        assert gift not in env.values()
+    assert env["HOME"] == str(pfade.home)
+    assert env["SANDBOX_HOME"] == str(pfade.home)
+    assert env["SANDBOX_TOOLS"] == str(pfade.tools)
+    assert env["UV_CACHE_DIR"].startswith(str(pfade.home))
+    assert env["UV_PROJECT_ENVIRONMENT"] == str(pfade.home / "venv")
+    assert env["UV_PYTHON_DOWNLOADS"] == "automatic"
+    assert "UV_OFFLINE" not in env
+    assert str(pfade.tools / "bin") in env["PATH"].split(":")
+
+
+def test_vorbereitungs_env_ohne_umleitung_hat_keine_git_config(tmp_path):
+    env = sandbox.baue_vorbereitung_env(Pfade(basis=tmp_path), {"CLAUDE_CODE_OAUTH_TOKEN": "t"})
+    assert not [k for k in env if k.startswith("GIT_CONFIG")]
+
+
+def test_gate_env_vorbereitet_ist_offline_und_findet_die_werkzeuge(tmp_path):
+    pfade = Pfade(basis=tmp_path)
+    env = sandbox.baue_gate_env(pfade.home, tmp_path / "uvbin", tools=pfade.tools)
+    assert env["UV_OFFLINE"] == "1"
+    assert env["UV_PYTHON_DOWNLOADS"] == "never"
+    assert env["COREPACK_ENABLE_NETWORK"] == "0"
+    assert env["PATH"].split(":")[0] == str(pfade.tools / "bin")
+    assert env["PNPM_HOME"].startswith(str(pfade.home))
+    assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
+    assert not [k for k in env if "TOKEN" in k or k.endswith("_KEY")]
+
+
+def test_gate_env_ohne_vorbereitung_bleibt_unveraendert(tmp_path):
+    env = sandbox.baue_gate_env(tmp_path / "home", tmp_path / "bin")
+    assert "UV_OFFLINE" not in env
+    assert "COREPACK_ENABLE_NETWORK" not in env
+
+
+def test_agent_env_vorbereitet_bekommt_werkzeuge_aber_kein_token(tmp_path):
+    pfade = Pfade(basis=tmp_path)
+    env = sandbox.baue_agent_env("claude", "CLAUDE_CODE_OAUTH_TOKEN", "tok", pfade, vorbereitet=True)
+    assert env["UV_OFFLINE"] == "1"
+    assert str(pfade.tools / "bin") in env["PATH"].split(":")
+    assert not [k for k in env if k.startswith("GIT_CONFIG")]
+    geheim = {k for k in env if any(s in k for s in ("TOKEN", "KEY", "SECRET", "PASSWORD"))}
+    assert geheim == {"CLAUDE_CODE_OAUTH_TOKEN"}
+
+
+def test_git_tokens_aus_env_liest_nur_die_umleitung_und_das_buildkit_token():
+    assert sandbox.git_tokens_aus_env({**POISON, **GIT_UMLEITUNG}) == (GIT_TOKEN,)
+    assert sandbox.git_tokens_aus_env({"PRIVATE_DEPS_TOKEN": "pdt"}) == ("pdt",)
+    assert sandbox.git_tokens_aus_env({"GIT_CONFIG_KEY_0": "safe.directory"}) == ()
+    assert sandbox.git_tokens_aus_env({}) == ()
+
+
+def test_suche_geheimnisse_nennt_pfade_und_nie_den_wert(tmp_path):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "treffer.txt").write_text(f"x {GIT_TOKEN} y\n")
+    (tmp_path / "a" / "binaer.bin").write_bytes(b"\x00\x01" + GIT_TOKEN.encode() + b"\x02")
+    (tmp_path / "a" / "sauber.txt").write_text("nichts\n")
+    treffer = sandbox.suche_geheimnisse([tmp_path], [GIT_TOKEN])
+    assert sorted(p.name for p in treffer) == ["binaer.bin", "treffer.txt"]
+    assert sandbox.suche_geheimnisse([tmp_path / "a" / "sauber.txt"], [GIT_TOKEN]) == []
+
+
+def test_suche_geheimnisse_ohne_werte_oder_mit_leerem_wert_findet_nichts(tmp_path):
+    (tmp_path / "f").write_text("irgendwas\n")
+    assert sandbox.suche_geheimnisse([tmp_path], []) == []
+    assert sandbox.suche_geheimnisse([tmp_path], [""]) == []
+
+
+def test_leere_agent_home_behaelt_nur_das_vorbereitete(tmp_path):
+    home = tmp_path / "home"
+    behalten = [
+        "venv/bin/python",
+        ".cache/uv/eintrag",
+        ".cache/corepack/pnpm",
+        ".cache/pnpm/v12/metadata-full/x.jsonl",
+        ".local/share/uv/python/py",
+        ".local/share/pnpm/store/x",
+    ]
+    weg = [
+        ".claude/sitzung",
+        ".config/x",
+        ".local/state/s",
+        ".local/share/opencode/auth.json",
+        "tmp/t",
+        ".cache/opencode/c",
+        "agent-spur",
+    ]
+    for rel in (*behalten, *weg):
+        ziel = home / rel
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        ziel.write_text("x")
+    sandbox._leere_agent_home(home)
+    assert all((home / rel).exists() for rel in behalten)
+    assert not any((home / rel).exists() for rel in weg)
+
+
+def _lauf_mit_vorbereitung(tmp_path, checkout, fake_agent, befehl, quelle=None, **extra):
+    url, sha = fake_agent
+    eingabe = _eingabe(
+        tmp_path, checkout, agent_url=url, agent_sha256=sha, agent_version="test", vorbereitung_befehl=befehl, **extra
+    )
+    return sandbox.fuehre_lauf(eingabe, quelle or {"CLAUDE_CODE_OAUTH_TOKEN": "t", **GIT_UMLEITUNG})
+
+
+def test_lauf_vorbereitung_laeuft_vor_dem_agenten_im_klon_und_das_gate_sieht_das_vorbereitete(
+    tmp_path, checkout, fake_agent
+):
+    befehl = (
+        'test ! -e "$SANDBOX_HOME/agent-spur" && test ! -e neu.txt && test -f README.md'
+        ' && mkdir -p "$SANDBOX_HOME/venv" "$SANDBOX_HOME/.cache/uv" "$SANDBOX_TOOLS/bin"'
+        ' && echo ok > "$SANDBOX_HOME/venv/marke" && echo c > "$SANDBOX_HOME/.cache/uv/eintrag"'
+    )
+    gate = 'test -f "$HOME/venv/marke" && test -f "$HOME/.cache/uv/eintrag" && test ! -e "$HOME/agent-spur"'
+    ergebnis = _lauf_mit_vorbereitung(tmp_path, checkout, fake_agent, befehl, gate_befehl=gate)
+    assert ergebnis.gate == "passed"
+    assert ergebnis.exit_code == 0
+    assert "diff --git a/neu.txt b/neu.txt" in ergebnis.patch.read_text()
+
+
+def test_lauf_vorbereitung_bekommt_das_git_token_aber_nicht_das_modell_credential(tmp_path, checkout, fake_agent):
+    befehl = 'test -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" && test -z "${GITHUB_TOKEN:-}" && test -n "$GIT_CONFIG_KEY_0"'
+    quelle = {"CLAUDE_CODE_OAUTH_TOKEN": "t", "GITHUB_TOKEN": "ghs_poison", **GIT_UMLEITUNG}
+    ergebnis = _lauf_mit_vorbereitung(tmp_path, checkout, fake_agent, befehl, quelle=quelle)
+    assert ergebnis.gate == "passed"
+
+
+def test_lauf_agent_und_gate_sehen_das_git_token_nie(tmp_path, checkout, monkeypatch):
+    skript = tmp_path / "fake.sh"
+    skript.write_text("#!/bin/sh\nenv > umgebung.txt\n")
+    monkeypatch.setattr(
+        sandbox, "starte_als_nobody", lambda b, c, e, **_kw: subprocess.run(b, cwd=c, env=e, check=False).returncode
+    )
+    eingabe = _eingabe(
+        tmp_path,
+        checkout,
+        agent_url=skript.as_uri(),
+        agent_sha256=_sha(skript.read_bytes()),
+        agent_version="t",
+        vorbereitung_befehl="true",
+        gate_befehl='test -z "$(env | grep -e x-access-token -e GIT_CONFIG_KEY_0=url)"',
+    )
+    ergebnis = sandbox.fuehre_lauf(eingabe, {"CLAUDE_CODE_OAUTH_TOKEN": "t", **GIT_UMLEITUNG})
+    assert ergebnis.gate == "passed"
+    assert ergebnis.patch is not None
+    patch = ergebnis.patch.read_text()
+    assert "umgebung.txt" in patch
+    assert GIT_TOKEN not in patch
+
+
+def test_lauf_vorbereitung_mit_fehler_bricht_vor_dem_agenten_ab(tmp_path, checkout, fake_agent):
+    with pytest.raises(SandboxFehler, match="Vorbereitung"):
+        _lauf_mit_vorbereitung(tmp_path, checkout, fake_agent, "exit 7")
+    assert not (tmp_path / "agent" / "home" / "agent-spur").exists()
+
+
+def test_lauf_vorbereitung_mit_token_in_einer_datei_bricht_ab_ohne_den_wert_zu_nennen(tmp_path, checkout, fake_agent):
+    befehl = 'echo "$GIT_CONFIG_KEY_0" > "$SANDBOX_HOME/leck.txt"'
+    with pytest.raises(SandboxFehler, match="Geheimnis") as fehler:
+        _lauf_mit_vorbereitung(tmp_path, checkout, fake_agent, befehl)
+    assert GIT_TOKEN not in str(fehler.value)
+    assert "leck.txt" in str(fehler.value)
+    assert not (tmp_path / "agent" / "home" / "agent-spur").exists()
+
+
+def test_lauf_vorbereitung_mit_dem_modell_credential_in_einer_datei_bricht_ab(tmp_path, checkout, fake_agent):
+    befehl = 'echo "wert-eines-credentials" > "$SANDBOX_HOME/leck.txt"'
+    quelle = {"CLAUDE_CODE_OAUTH_TOKEN": "wert-eines-credentials", **GIT_UMLEITUNG}
+    with pytest.raises(SandboxFehler, match="Geheimnis"):
+        _lauf_mit_vorbereitung(tmp_path, checkout, fake_agent, befehl, quelle=quelle)
+
+
+def test_lauf_vorbereitung_darf_den_klon_nicht_veraendern(tmp_path, checkout, fake_agent):
+    for befehl in ("echo x >> README.md", "echo x > neue-datei.txt"):
+        with pytest.raises(SandboxFehler, match="veraendert"):
+            _lauf_mit_vorbereitung(tmp_path, checkout, fake_agent, befehl)
+        shutil.rmtree(tmp_path / "agent")
+
+
+def test_lauf_vorbereitung_darf_ignorierte_dateien_anlegen(tmp_path, checkout, fake_agent):
+    (checkout / ".gitignore").write_text("node_modules/\n")
+    _git(checkout, "add", ".gitignore")
+    _git(checkout, "commit", "-q", "-m", "ignore")
+    ergebnis = _lauf_mit_vorbereitung(
+        tmp_path, checkout, fake_agent, "mkdir -p node_modules/p && echo x > node_modules/p/index.js"
+    )
+    assert "node_modules" not in ergebnis.patch.read_text()
+
+
+def test_eingabe_aus_env_liest_den_vorbereitungsbefehl(tmp_path):
+    basis = {
+        "SANDBOX_AGENT": "claude",
+        "SANDBOX_PROMPT_FILE": str(tmp_path / "p.md"),
+        "SANDBOX_MODEL": "claude-haiku-5-5",
+        "SANDBOX_CREDENTIAL_NAME": "CLAUDE_CODE_OAUTH_TOKEN",
+        "SANDBOX_GATE_COMMAND": "true",
+        "SANDBOX_WORKSPACE": str(tmp_path),
+    }
+    assert sandbox.eingabe_aus_env(basis).vorbereitung_befehl is None
+    assert sandbox.eingabe_aus_env({**basis, "SANDBOX_PREPARE_COMMAND": "  "}).vorbereitung_befehl is None
+    assert sandbox.eingabe_aus_env({**basis, "SANDBOX_PREPARE_COMMAND": "uv sync"}).vorbereitung_befehl == "uv sync"
