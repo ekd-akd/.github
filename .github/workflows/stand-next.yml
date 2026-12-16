@@ -151,7 +151,7 @@ jobs:
 
       # Nur die Cache-Pfade: stand laedt sein Python 3.14 selbst (uv, Netz offen), und uv hat kein setup-python noetig.
       # Nach dem Checkout, damit auch die lokale Kopie der Action (Tests) gefunden wird.
-      - uses: ekd-akd/.github/actions/python-toolcache@47c054cf88442b93e8474635676bb8a19e056f23
+      - uses: ekd-akd/.github/actions/python-toolcache@437e57733a862b9d0aa9c24845adbd3c86e0ed9f
         id: toolcache
         with:
           mit-venv: "false"
@@ -288,7 +288,7 @@ jobs:
           ref: ${{ needs.report.outputs.sha }}
           persist-credentials: false
 
-      - uses: ekd-akd/.github/actions/python-toolcache@47c054cf88442b93e8474635676bb8a19e056f23
+      - uses: ekd-akd/.github/actions/python-toolcache@437e57733a862b9d0aa9c24845adbd3c86e0ed9f
         id: toolcache
 
       # Aus dem oeffentlichen Repo am gepinnten Stand, ausserhalb des Checkouts (sonst wuerde es im Diff auftauchen).
@@ -313,7 +313,7 @@ jobs:
           path: ${{ runner.temp }}/stand-report
 
       # Direkt vor pax: nur OLLAMA_API_KEY, maskiert, in der Umgebung der folgenden Schritte.
-      - uses: ekd-akd/.github/actions/sops-env@47c054cf88442b93e8474635676bb8a19e056f23
+      - uses: ekd-akd/.github/actions/sops-env@437e57733a862b9d0aa9c24845adbd3c86e0ed9f
         with:
           datei: ${{ inputs.sops-datei }}
           namen: OLLAMA_API_KEY
@@ -509,7 +509,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       # Mit einem Stand-in (Tests) kein echtes Credential: es bekaeme einen fremden Prozess nur zu sehen.
-      - uses: ekd-akd/.github/actions/sops-env@47c054cf88442b93e8474635676bb8a19e056f23
+      - uses: ekd-akd/.github/actions/sops-env@437e57733a862b9d0aa9c24845adbd3c86e0ed9f
         if: ${{ inputs.agent-url == '' }}
         with:
           datei: ${{ inputs.sops-datei }}
@@ -524,7 +524,7 @@ jobs:
 
       # Lese-Token fuer private Repos: GIT_CONFIG_* nur in der Job-Umgebung, nur fuer die Vorbereitung als root. Der
       # Bauagent und das Gate laufen mit eigener, leerer Umgebung (agent-sandbox) und sehen es nie.
-      - uses: ekd-akd/.github/actions/private-deps@47c054cf88442b93e8474635676bb8a19e056f23
+      - uses: ekd-akd/.github/actions/private-deps@437e57733a862b9d0aa9c24845adbd3c86e0ed9f
         if: ${{ inputs.private-deps }}
         with:
           only-if-needed: "false"
@@ -532,7 +532,7 @@ jobs:
 
       - name: Bau als nobody
         id: sandbox
-        uses: ekd-akd/.github/actions/agent-sandbox@47c054cf88442b93e8474635676bb8a19e056f23
+        uses: ekd-akd/.github/actions/agent-sandbox@437e57733a862b9d0aa9c24845adbd3c86e0ed9f
         with:
           agent: ${{ inputs.bauagent }}
           agent-url: ${{ steps.agent.outputs.url }}
@@ -614,7 +614,7 @@ jobs:
           ref: ${{ needs.report.outputs.sha }}
           persist-credentials: false
 
-      - uses: ekd-akd/.github/actions/python-toolcache@47c054cf88442b93e8474635676bb8a19e056f23
+      - uses: ekd-akd/.github/actions/python-toolcache@437e57733a862b9d0aa9c24845adbd3c86e0ed9f
         with:
           mit-venv: "false"
 
@@ -664,7 +664,7 @@ jobs:
 
       - name: Veroeffentlichen
         id: publish
-        uses: ekd-akd/.github/actions/stand-publish@47c054cf88442b93e8474635676bb8a19e056f23
+        uses: ekd-akd/.github/actions/stand-publish@437e57733a862b9d0aa9c24845adbd3c86e0ed9f
         with:
           patch: ${{ steps.patch.outputs.patch }}
           art: ${{ steps.patch.outputs.art }}
