@@ -133,6 +133,20 @@ class Umgebung:
     def remote_branches(self) -> list[str]:
         return [z.split("/", 2)[-1] for z in _git(self.remote, "branch", "--format=%(refname)").splitlines()]
 
+    def basis_laeuft_weiter(self, pfad: str, inhalt: str) -> str:
+        """Ein anderer Beteiligter pusht waehrend des Laufs auf `main` (der Checkout bleibt unberuehrt); neuer Stand."""
+        zweit = self.wurzel / "zweit"
+        if not zweit.exists():
+            _git(self.wurzel, "clone", "-q", str(self.remote), str(zweit))
+        _git(zweit, "pull", "-q", "origin", "main")
+        ziel = zweit / pfad
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        ziel.write_text(inhalt, encoding="utf-8")
+        _git(zweit, "add", "--", pfad)
+        _git(zweit, "commit", "-q", "-m", f"weiter: {pfad}")
+        _git(zweit, "push", "-q", "origin", "HEAD:main")
+        return _git(zweit, "rev-parse", "HEAD").strip()
+
 
 @pytest.fixture
 def umgebung(tmp_path: Path) -> Umgebung:
@@ -215,6 +229,8 @@ def test_gluecke_nicht_anwendbarer_patch_laesst_keinen_branch_auf_dem_remote(umg
     (umgebung.arbeit / PLAN_NEU).write_text("da\n", encoding="utf-8")
     _git(umgebung.arbeit, "add", "--", PLAN_NEU)
     _git(umgebung.arbeit, "commit", "-q", "-m", "plan")
+    # Der Branch entsteht auf dem Stand des Remotes, nicht des Checkouts: der Plan muss dort schon liegen.
+    _git(umgebung.arbeit, "push", "-q", "origin", "HEAD:main")
     codes = _lauf(umgebung, patch)
     assert codes["anwenden"] != 0
     assert "already exists" in umgebung.letzte_ausgabe
@@ -263,4 +279,40 @@ def test_gluecke_plan_lauf_mit_zusaetzlicher_datei_wird_abgelehnt(umgebung: Umge
     patch = umgebung.patch("src/neu.py", "x = 1\n")
     codes = _lauf(umgebung, patch, ("eingaben", "pruefen"))
     assert codes["pruefen"] == 1
+    assert umgebung.remote_branches() == ["main"]
+
+
+WORKFLOW = ".github/workflows/stand-next.yml"
+
+
+def test_gluecke_branch_setzt_auf_dem_aktuellen_stand_der_basis_auf(umgebung: Umgebung) -> None:
+    """Lief `main` waehrend des Laufs weiter (hier mit einer Workflow-Datei), traegt der Branch den neuen Stand."""
+    patch = umgebung.patch("src/neu.py", "x = 1\n")
+    neu = umgebung.basis_laeuft_weiter(WORKFLOW, "on: push\n")
+    codes = _lauf(umgebung, patch, art="bau", dokument=BAU_PLAN)
+    assert codes == {"eingaben": 0, "belegt": 0, "anwenden": 0, "pr": 0}, umgebung.letzte_ausgabe
+    branch = "stand/bau-2026-01-01-beispiel"
+    assert _git(umgebung.remote, "rev-parse", f"{branch}^").strip() == neu
+    # Gegenueber der Basis aendert der Branch nur die Dateien des Patches, nie die Workflow-Datei.
+    assert _git(umgebung.remote, "diff", "--name-only", "main", branch).split() == ["src/neu.py"]
+
+
+def test_gluecke_patch_der_nicht_mehr_auf_die_basis_passt_wird_nicht_gepusht(umgebung: Umgebung) -> None:
+    patch = umgebung.patch(PLAN_NEU, "a\n")
+    umgebung.basis_laeuft_weiter(PLAN_NEU, "anderer Plan\n")
+    codes = _lauf(umgebung, patch)
+    assert codes["anwenden"] != 0
+    assert "passt nicht auf den aktuellen Stand von main" in umgebung.letzte_ausgabe
+    assert "pr" not in codes
+    assert umgebung.remote_branches() == ["main"]
+
+
+def test_gluecke_basis_zwischen_anlegen_und_push_verhindert_den_push(umgebung: Umgebung) -> None:
+    patch = umgebung.patch("src/neu.py", "x = 1\n")
+    vorbereitet = _lauf(umgebung, patch, ("eingaben", "belegt", "anwenden"), art="bau", dokument=BAU_PLAN)
+    assert vorbereitet == {"eingaben": 0, "belegt": 0, "anwenden": 0}, umgebung.letzte_ausgabe
+    umgebung.basis_laeuft_weiter(WORKFLOW, "on: push\n")
+    codes = _lauf(umgebung, patch, ("pr",), art="bau", dokument=BAU_PLAN)
+    assert codes["pr"] != 0
+    assert "hat sich seit dem Anlegen des Branches veraendert" in umgebung.letzte_ausgabe
     assert umgebung.remote_branches() == ["main"]
