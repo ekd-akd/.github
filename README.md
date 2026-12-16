@@ -31,7 +31,10 @@ Apps call these with `uses:` — they don't duplicate the logic.
 unprivileged user `nobody` on a copy of the checkout and returns the changes as a patch. The agent gets only its model
 credential, never a GitHub token. An optional `prepare-command` runs once as root before the agent (network and the job's git
 URL rewrite, no model credential) to install the gate's dependencies below the sandbox home; afterwards the copy must be
-unchanged, a canary scan must find no token in any file, and agent and gate run offline. For self-hosted Linux runners; unit tests: `uv run --project actions/agent-sandbox pytest actions/agent-sandbox/tests`.
+unchanged, a canary scan must find no token in any file, and agent and gate run offline. An optional `format-command` runs
+after the agent and before the patch is taken (as `nobody`, offline, the gate's environment, no credential): the agent has no
+shell and cannot run a formatter, and a format step inside the gate would change only the copy, not the patch. Its changes
+are part of the patch and are checked by `stand-publish` like any other; a non-zero exit fails the run without a patch. For self-hosted Linux runners; unit tests: `uv run --project actions/agent-sandbox pytest actions/agent-sandbox/tests`.
 
 `actions/stand-publish/` checks a patch (paths, symlinks, binaries, document headers, size), creates `stand/plan-<spec>` or
 `stand/bau-<plan>`, applies the patch and opens the PR with the token of a GitHub App (PRs opened with `GITHUB_TOKEN`

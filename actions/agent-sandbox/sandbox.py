@@ -21,6 +21,12 @@ everything below home belongs to `nobody`. Agent and gate then run offline with 
 code run as root with the read token: the same trust as the CI jobs on these runners, and it runs before any output
 of the agent exists. What it does not give: protection of the gate from the agent. The agent can change the venv and the
 caches, so a green gate is advice; the full CI on the resulting pull request decides.
+
+Optional formatting (`format_befehl`): the agent has no shell and cannot run a formatter, but the gate (and the CI of
+the pull request) usually demands formatted files. A format step in the gate would change only the copy, never the
+patch, which is taken first. So the command runs after the agent and before the patch, as `nobody`, offline, with the
+environment of the gate (no credential, prepared tools) and a home free of the agent's traces. What it changes becomes
+part of the patch, and the publisher checks that patch like any other. A failing command fails the run closed: no patch.
 """
 
 import contextlib
@@ -112,6 +118,7 @@ class Eingabe(BaseModel):
     credential_name: CredentialName
     gate_befehl: str = Field(min_length=1)
     vorbereitung_befehl: str | None = None
+    format_befehl: str | None = None
     workspace: Path
     arbeitsverzeichnis: Path
     agent_version: str | None = None
@@ -802,12 +809,13 @@ def fuehre_lauf(eingabe: Eingabe, quelle_env: Mapping[str, str]) -> Ergebnis:
     if exit_code != 0:
         return Ergebnis(patch=None, gate="failed", exit_code=exit_code)
 
+    _formatiere(eingabe, pfade, uid, vorbereitet)
     patch = hole_patch(pfade.repo, pfade.patch)
     return Ergebnis(patch=patch, gate=_fuehre_gate_aus(eingabe, pfade, uid, vorbereitet), exit_code=0)
 
 
-def _fuehre_gate_aus(eingabe: Eingabe, pfade: Pfade, uid: int | None, vorbereitet: bool) -> GateStatus:
-    """Run the gate as nobody on the result. It must not find the agent's home (sessions, caches) again."""
+def _starte_ohne_credential(befehl: str, eingabe: Eingabe, pfade: Pfade, uid: int | None, vorbereitet: bool) -> int:
+    """Run a shell command as nobody in the copy with the gate's environment; the agent's home is cleared first."""
     # With a preparation only what it left behind stays (venv, caches); the rest of the home is the agent's.
     if vorbereitet:
         _leere_agent_home(pfade.home)
@@ -816,9 +824,25 @@ def _fuehre_gate_aus(eingabe: Eingabe, pfade: Pfade, uid: int | None, vorbereite
     _lege_home_an(pfade.home, uid)
     uv = shutil.which("uv")
     env = baue_gate_env(pfade.home, Path(uv).parent if uv else pfade.bin, tools=pfade.tools if vorbereitet else None)
-    code = starte_als_nobody(["bash", "-c", eingabe.gate_befehl], pfade.repo, env, zeitlimit=eingabe.zeitlimit_s)
+    code = starte_als_nobody(["bash", "-c", befehl], pfade.repo, env, zeitlimit=eingabe.zeitlimit_s)
     if uid is not None:
         _beende_prozesse_von(uid)
+    return code
+
+
+def _formatiere(eingabe: Eingabe, pfade: Pfade, uid: int | None, vorbereitet: bool) -> None:
+    """Run the optional format command before the patch is taken. Fails closed: any other exit code than 0 raises."""
+    if eingabe.format_befehl is None:
+        return
+    code = _starte_ohne_credential(eingabe.format_befehl, eingabe, pfade, uid, vorbereitet)
+    if code != 0:
+        msg = f"Formatierung endete mit Exit-Code {code}; es entsteht kein Patch"
+        raise SandboxFehler(msg)
+
+
+def _fuehre_gate_aus(eingabe: Eingabe, pfade: Pfade, uid: int | None, vorbereitet: bool) -> GateStatus:
+    """Run the gate as nobody on the result. It must not find the agent's home (sessions, caches) again."""
+    code = _starte_ohne_credential(eingabe.gate_befehl, eingabe, pfade, uid, vorbereitet)
     return "passed" if code == 0 else "failed"
 
 
@@ -846,6 +870,7 @@ def eingabe_aus_env(env: Mapping[str, str]) -> Eingabe:
             "credential_name": env.get("SANDBOX_CREDENTIAL_NAME", ""),
             "gate_befehl": env.get("SANDBOX_GATE_COMMAND", ""),
             "vorbereitung_befehl": _optional(env, "SANDBOX_PREPARE_COMMAND"),
+            "format_befehl": _optional(env, "SANDBOX_FORMAT_COMMAND"),
             "workspace": env.get("SANDBOX_WORKSPACE") or env.get("GITHUB_WORKSPACE", ""),
             "arbeitsverzeichnis": env.get("SANDBOX_WORK_DIR") or f"{env.get('RUNNER_TEMP', '')}/agent-sandbox",
             "standards_pfad": standards,
