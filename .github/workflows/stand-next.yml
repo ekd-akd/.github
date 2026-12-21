@@ -166,7 +166,7 @@ jobs:
       # Die Tag v1.2.0 fehlt noch: volle SHA des gemergten Standes (Merge PR 13), nach dem Tag auf dessen SHA pinnen.
       - name: Stand-Report
         id: stand
-        uses: bartixcloud/workflows/actions/stand@146b143500652e1046b471b3d7b7bb7ae5564c05
+        uses: bartixcloud/workflows/actions/stand@613e3dd82c1a2ef4c219ca0b53c3e0caf8809fbf
         env:
           RUNNER_TOOL_CACHE: ${{ runner.temp }}/toolcache
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/stand-venv
